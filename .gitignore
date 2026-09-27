@@ -1,0 +1,30 @@
+# macOS filesystem metadata
+.DS_Store
+.AppleDouble
+._*
+
+# Xcode personal state; shared schemes and project files remain versioned
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.xcscmblueprint
+
+# Local build/cache directories (normal builds use the external parent cache)
+/.openSolid-cache/
+/DerivedData/
+/build/
+/.build/
+/Geometry/build/
+
+# Generated application bundles, installers, previews and validation logs
+/dist/
+*.app/
+*.dmg
+*.dSYM/
+*.xcarchive/
+
+# Local root build logs and editor backups
+/build*.log
+*.swp
+*.swo
+*~

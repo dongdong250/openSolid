@@ -1,0 +1,181 @@
+import MetalKit
+
+// Appended to ContentView.swift by run-viewport-refresh-validation.sh so the test
+// exercises the actual private workspace and viewport composition.
+@MainActor
+private final class ViewportDrawProbe: NSObject, MTKViewDelegate {
+    let renderer:MetalCADViewport.Renderer
+    var states:[ViewportCamera.RenderState]=[]
+    var texture:MTLTexture?
+    init(renderer:MetalCADViewport.Renderer) { self.renderer=renderer }
+    func mtkView(_ view:MTKView,drawableSizeWillChange size:CGSize) { renderer.mtkView(view,drawableSizeWillChange:size) }
+    func draw(in view:MTKView) {
+        guard let drawable=view.currentDrawable,view.currentRenderPassDescriptor != nil else { return }
+        renderer.draw(in:view)
+        texture=drawable.texture
+        states.append(renderer.camera.renderState)
+    }
+}
+
+@main
+struct ViewportRefreshValidation {
+    @MainActor static func main() throws {
+        _ = NSApplication.shared
+        guard let device=MTLCreateSystemDefaultDevice() else { fatalError("Metal device required") }
+        _ = try device.makeDefaultLibrary(bundle:Bundle.main)
+        precondition(GeometryService.shared.availabilityError == nil)
+        func settle(_ window:NSWindow) {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.2))
+            window.displayIfNeeded()
+            RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        }
+        func metalView(in view:NSView) -> CADMetalView? {
+            if let metal=view as? CADMetalView { return metal }
+            return view.subviews.lazy.compactMap { metalView(in:$0) }.first
+        }
+        // Exercise the picked frame through the Swift ABI and exact OCCT cuts.
+        for slope in [0.0,0.0001,0.0003] {
+            let points=[CADPoint3D(x:-1,y:-1,z:0-slope),CADPoint3D(x:1,y:-1,z:0-slope),CADPoint3D(x:1,y:1,z:slope),CADPoint3D(x:-1,y:1,z:slope)]
+            let patch=ExtrusionMesh(triangles:[CADTriangle(a:points[0],b:points[1],c:points[2]),CADTriangle(a:points[0],b:points[2],c:points[3])],edges:[(points[0],points[1]),(points[1],points[2]),(points[2],points[3]),(points[3],points[0])],volume:0)
+            let camera=ViewportCamera(),size=CGSize(width:800,height:600)
+            var support=camera.face(at:camera.project(.zero,in:size),in:size,mesh:patch)!
+            var document=CADDocument()
+            document.sketchPlane = .top; document.sketchSupport=support
+            let base=SketchEntity(tool:.rectangle,start:CGPoint(x:-1,y:-1),end:CGPoint(x:1,y:1))
+            document.entities=[base]; document.extrusion=ExtrusionFeature(sourceEntityID:base.id,depth:1)
+            let initial=try GeometryService.shared.buildExtrusion(document:document)!
+            precondition(abs(initial.volume-4)<1e-6)
+            support.origin.x += support.normal.x; support.origin.y += support.normal.y; support.origin.z += support.normal.z
+            document.createSketch(on:.top,support:support)
+            let cut=SketchEntity(tool:.rectangle,start:CGPoint(x:-0.25,y:-0.25),end:CGPoint(x:0.25,y:0.25))
+            document.entities=[cut]
+            document.cutExtrusion=ExtrusionFeature(sourceEntityID:cut.id,depth:0.5,parameters:ExtrusionParameters(reversed:true))
+            let result=try GeometryService.shared.buildExtrusion(document:document)!
+            precondition(abs(result.volume-3.875)<1e-6)
+        }
+        print("Picked support frames passed OCCT extrusion and second-sketch cut volume validation")
+        let selection=WorkspaceModel()
+        let baseProfile=SketchEntity(tool:.rectangle,start:CGPoint(x:-1,y:-1),end:CGPoint(x:1,y:1))
+        selection.document.sketchPlane = .front; selection.document.entities=[baseProfile]
+        selection.document.extrusion=ExtrusionFeature(sourceEntityID:baseProfile.id,depth:2)
+        var faceSupport=SketchSupport.reference(.front); faceSupport.origin.y=2
+        selection.document.createSketch(on:.front,support:faceSupport)
+        let profile=SketchEntity(tool:.circle,start:.zero,end:CGPoint(x:0.2,y:0))
+        selection.document.entities=[profile]
+        let id=selection.document.sketches.last!.id,size=CGSize(width:800,height:600)
+        let root=NSHostingView(rootView:CADViewport(model:selection).frame(width:size.width,height:size.height))
+        let window=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:.borderless,backing:.buffered,defer:false)
+        window.contentView=root; window.orderFront(nil); settle(window)
+        func input(in view:NSView)->SketchInputView? {
+            if let input=view as? SketchInputView { return input }
+            return view.subviews.lazy.compactMap { input(in:$0) }.first
+        }
+        func click(_ point:CGPoint) {
+            let target=input(in:root)!,location=target.convert(point,to:nil)
+            let down=NSEvent.mouseEvent(with:.leftMouseDown,location:location,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+            let up=NSEvent.mouseEvent(with:.leftMouseUp,location:location,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:2,clickCount:1,pressure:0)!
+            let hit=root.hitTest(root.superview?.convert(location,from:nil) ?? location)
+            precondition(hit === target,"Viewport event was intercepted by \(String(describing:hit))")
+            window.sendEvent(down); window.sendEvent(up); settle(window)
+        }
+        selection.startCutExtrusion()
+        precondition(selection.isEditingCutExtrusion && selection.cutExtrusionSourceID == nil)
+        click(NormalSelectionCanvas(model:selection).screen(profile.end,sketch:selection.document.sketches.last!,size:size))
+        precondition(selection.selectedNormalSketchID == id && selection.cutExtrusionSourceID == profile.id && !selection.isEditingSketch)
+        selection.cancelCurrentTool(); settle(window)
+        click(selection.camera.project(SIMD3<Float>(0,2,0.7),in:size))
+        precondition(selection.selectedSolidFaceID != nil && selection.selectedSolidFace != nil)
+        selection.startSketch(); settle(window)
+        precondition(selection.isEditingSketch && !selection.isChoosingPlane && selection.document.sketchSupport != nil && selection.document.sketches.count == 3)
+        window.orderOut(nil)
+        print("Native mouse events passed: normal sketch selection into pending feature and selected-face direct sketch creation")
+
+        let appearance=WorkspaceModel()
+        appearance.document.sketchPlane = .top
+        let round=SketchEntity(tool:.circle,start:.zero,end:CGPoint(x:1,y:0))
+        appearance.document.entities=[round]
+        appearance.document.extrusion=ExtrusionFeature(sourceEntityID:round.id,depth:2)
+        let baseMesh=try GeometryService.shared.buildExtrusion(document:appearance.document)!
+        // Kernel normals on the cylindrical wall must vary continuously, while
+        // normals within a cap stay constant.
+        precondition(baseMesh.triangles.allSatisfy { $0.normals?.count == 3 })
+        precondition(baseMesh.triangles.contains { triangle in
+            let normals=triangle.normals!
+            return abs(normals[0].z)<0.1 && abs(normals[0].x-normals[1].x)+abs(normals[0].y-normals[1].y)>0.01
+        })
+        appearance.camera.fit(mesh:baseMesh,in:CGSize(width:800,height:600))
+        let appearanceHost=NSHostingView(rootView:CADViewport(model:appearance).frame(width:800,height:600))
+        let appearanceWindow=NSWindow(contentRect:NSRect(x:0,y:0,width:800,height:600),styleMask:.borderless,backing:.buffered,defer:false)
+        appearanceWindow.contentView=appearanceHost; appearanceWindow.orderFront(nil); settle(appearanceWindow)
+        let metal=metalView(in:appearanceHost)!
+        metal.framebufferOnly=false
+        let renderer=metal.delegate as! MetalCADViewport.Renderer
+        let probe=ViewportDrawProbe(renderer:renderer); metal.delegate=probe
+        let output=URL(fileURLWithPath:ProcessInfo.processInfo.environment["OPEN_SOLID_VIEWPORT_VALIDATION_OUTPUT"] ?? "/tmp/opensolid-display-previews",isDirectory:true)
+        try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
+        for (index,style) in ViewportDisplayStyle.allCases.enumerated() {
+            appearance.displayStyle=style
+            metal.setNeedsDisplay(metal.bounds); settle(appearanceWindow)
+            precondition(renderer.displayStyle == style)
+            let texture=probe.texture!,device=texture.device
+            let row=((texture.width*4+255)/256)*256
+            let buffer=device.makeBuffer(length:row*texture.height,options:.storageModeShared)!
+            let command=device.makeCommandQueue()!.makeCommandBuffer()!,blit=command.makeBlitCommandEncoder()!
+            blit.copy(from:texture,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(x:0,y:0,z:0),sourceSize:MTLSize(width:texture.width,height:texture.height,depth:1),to:buffer,destinationOffset:0,destinationBytesPerRow:row,destinationBytesPerImage:row*texture.height)
+            blit.endEncoding(); command.commit(); command.waitUntilCompleted()
+            let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:texture.width,pixelsHigh:texture.height,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:texture.width*4,bitsPerPixel:32)!
+            let source=buffer.contents().assumingMemoryBound(to:UInt8.self),dest=bitmap.bitmapData!
+            for y in 0..<texture.height { for x in 0..<texture.width {
+                let a=y*row+x*4,b=(y*texture.width+x)*4
+                dest[b]=source[a+2]; dest[b+1]=source[a+1]; dest[b+2]=source[a]; dest[b+3]=255
+            } }
+            try bitmap.representation(using:.png,properties:[:])!.write(to:output.appendingPathComponent("display-\(index).png"))
+        }
+        metal.delegate=renderer; appearanceWindow.orderOut(nil)
+        print("Five Metal display styles and continuous cylinder normals passed; PNG previews exported")
+        for mode in ["choosing-support","second-sketch","hole-positions"] {
+            let model=WorkspaceModel()
+            let profile=SketchEntity(tool:.rectangle,start:CGPoint(x:-0.6,y:-0.6),end:CGPoint(x:0.6,y:0.6))
+            model.document.sketchPlane = .front
+            model.document.entities=[profile]
+            model.document.extrusion=ExtrusionFeature(sourceEntityID:profile.id,depth:1)
+            if mode == "hole-positions" { model.startHoleWizard(); model.holePositionsTab=true }
+            else {
+                model.startSketch()
+                if mode == "second-sketch" {
+                    var support=SketchSupport.reference(.front); support.origin.y=1
+                    model.select(.front,support:support)
+                    precondition(model.document.sketches.count == 2)
+                }
+            }
+            let size=CGSize(width:800,height:600)
+            let host=NSHostingView(rootView:CADViewport(model:model).frame(width:size.width,height:size.height))
+            let window=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:.borderless,backing:.buffered,defer:false)
+            window.contentView=host; window.orderFront(nil)
+            settle(window)
+            guard let metal=metalView(in:host), let renderer=metal.delegate as? MetalCADViewport.Renderer else { fatalError("Missing actual Metal view") }
+            let probe=ViewportDrawProbe(renderer:renderer)
+            metal.delegate=probe
+            // Flush the initial frame once. Camera changes below never explicitly
+            // invalidate the Metal view or call the renderer's input handlers.
+            metal.setNeedsDisplay(metal.bounds); settle(window)
+            precondition(!probe.states.isEmpty,"Initial Metal frame did not render")
+            func verify(_ label:String,_ change:()->Void) {
+                let count=probe.states.count
+                change()
+                settle(window)
+                precondition(probe.states.count>count,"\(mode): Metal failed to redraw after \(label)")
+                precondition(probe.states.last == model.camera.renderState,"\(mode): Metal used stale camera after \(label)")
+            }
+            verify("pan") { model.camera.pan(by:CGPoint(x:73,y:-41)) }
+            verify("zoom") { model.camera.zoom(by:1.35) }
+            verify("magnify") { model.camera.zoom(by:0.8) }
+            verify("orbit anchor") { model.camera.beginOrbit(at:CGPoint(x:310,y:280),in:size) }
+            verify("orbit") { model.camera.orbit(by:CGPoint(x:18,y:-12)) }
+            verify("pan with orbit anchor") { model.camera.pan(by:CGPoint(x:-22,y:35)) }
+            verify("fit") { model.camera.fit() }
+            print("Metal redraw synchronization passed for \(mode): pan, zoom, magnify, anchor, orbit, fit")
+            metal.delegate=renderer; window.orderOut(nil)
+        }
+    }
+}

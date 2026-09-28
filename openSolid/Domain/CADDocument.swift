@@ -58,6 +58,8 @@ struct SketchEntity: Codable, Identifiable, Equatable {
     var rectangleCorners: [CGPoint]? = nil
     var polygonCircleMode: SketchPolygonCircleMode? = nil
     var drivingSize: Double? = nil
+    var drivingWidth: Double? = nil
+    var drivingHeight: Double? = nil
     var isInfinite: Bool? = nil
     var arcSweepRadians: Double? = nil
     var tangentAttachment: SketchArcAttachment? = nil
@@ -102,6 +104,7 @@ struct StoredSketch: Codable, Equatable, Identifiable {
     var plane: ReferencePlane
     var entities: [SketchEntity]
     var links: [SketchLink]?
+    var dimensions: [SketchDimensionConstraint]? = nil
     var support: SketchSupport? = nil
 }
 
@@ -137,7 +140,7 @@ struct ProfileFeatureStep: Codable, Equatable, Identifiable {
 }
 
 struct CADDocument: Codable, Equatable {
-    var formatVersion = 4
+    var formatVersion = 5
     var additionalFeatures:[ProfileFeatureStep]? = nil
     var sketchVisibility: [String:Bool]? = nil
     var bodyVisible: Bool? = nil
@@ -148,6 +151,7 @@ struct CADDocument: Codable, Equatable {
     var sketchPlane: ReferencePlane?
     var entities: [SketchEntity] = []
     var sketchLinks: [SketchLink]? = nil
+    var sketchDimensions: [SketchDimensionConstraint]? = nil
     var extrusion: ExtrusionFeature?
     var revolution: RevolutionFeature?
     var cutExtrusion: ExtrusionFeature?
@@ -158,7 +162,7 @@ struct CADDocument: Codable, Equatable {
     var sketches: [StoredSketch] {
         var result = storedSketches ?? []
         if let plane = sketchPlane {
-            result.append(StoredSketch(id:activeSketchID ?? UUID(uuidString:"00000000-0000-0000-0000-000000000001")!,plane:plane,entities:entities,links:sketchLinks,support:sketchSupport))
+            result.append(StoredSketch(id:activeSketchID ?? UUID(uuidString:"00000000-0000-0000-0000-000000000001")!,plane:plane,entities:entities,links:sketchLinks,dimensions:sketchDimensions,support:sketchSupport))
         }
         return result
     }
@@ -203,6 +207,7 @@ struct CADDocument: Codable, Equatable {
         sketchSupport = support
         entities = []
         sketchLinks = nil
+        sketchDimensions = nil
     }
 
     mutating func activateSketch(_ id: UUID) {
@@ -213,6 +218,7 @@ struct CADDocument: Codable, Equatable {
         sketchSupport = target.support
         entities = target.entities
         sketchLinks = target.links
+        sketchDimensions = target.dimensions
     }
 }
 
@@ -285,7 +291,12 @@ enum SketchPicking {
         var entityID: UUID?
     }
 
-    static func hit(_ cursor: CGPoint, entities: [SketchEntity], tolerance: CGFloat) -> Hit? {
+    static func hit(
+        _ cursor: CGPoint,
+        entities: [SketchEntity],
+        tolerance: CGFloat,
+        revealedCircleCenters: Set<UUID> = []
+    ) -> Hit? {
         func distance(_ point: CGPoint) -> CGFloat { hypot(point.x-cursor.x, point.y-cursor.y) }
         var points: [Hit] = [Hit(point: .zero, entityID: nil)]
         var edges: [Hit] = []
@@ -320,7 +331,8 @@ enum SketchPicking {
                 segments=arcPoints.indices.dropLast().map { (arcPoints[$0],arcPoints[$0+1]) }
             case .circle:
                 let radius = hypot(entity.end.x-entity.start.x, entity.end.y-entity.start.y)
-                vertices = [entity.start] + [CGPoint(x: entity.start.x+radius, y: entity.start.y), CGPoint(x: entity.start.x-radius, y: entity.start.y), CGPoint(x: entity.start.x, y: entity.start.y+radius), CGPoint(x: entity.start.x, y: entity.start.y-radius)]
+                vertices = [CGPoint(x: entity.start.x+radius, y: entity.start.y), CGPoint(x: entity.start.x-radius, y: entity.start.y), CGPoint(x: entity.start.x, y: entity.start.y+radius), CGPoint(x: entity.start.x, y: entity.start.y-radius)]
+                if revealedCircleCenters.contains(entity.id) { vertices.insert(entity.start, at: 0) }
                 segments=(0..<64).map { index in
                     let a=CGFloat(index)*2 * .pi/64,b=CGFloat(index+1)*2 * .pi/64
                     return (CGPoint(x:entity.start.x+radius*cos(a),y:entity.start.y+radius*sin(a)),CGPoint(x:entity.start.x+radius*cos(b),y:entity.start.y+radius*sin(b)))

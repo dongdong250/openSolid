@@ -18,18 +18,34 @@ struct SketchPickingTests {
         check(CGPoint(x: 2.01, y: 1.02), CGPoint(x: 2, y: 1), line.id)
         check(CGPoint(x: 2.4, y: 1.02), CGPoint(x: 2.4, y: 1), line.id)
         check(CGPoint(x: 6.01, y: 4.02), CGPoint(x: 6, y: 4), rectangle.id)
-        check(CGPoint(x: 8.02, y: 8.01), circle.start, circle.id)
+        precondition(SketchPicking.hit(CGPoint(x: 8.02,y: 8.01),entities:entities,tolerance:0.05)?.entityID != circle.id)
+        let revealedCenter=SketchPicking.hit(
+            CGPoint(x:8.02,y:8.01),
+            entities:entities,
+            tolerance:0.05,
+            revealedCircleCenters:Set([circle.id])
+        )
+        precondition(revealedCenter?.entityID == circle.id)
+        precondition(hypot((revealedCenter?.point.x ?? 0)-circle.start.x,(revealedCenter?.point.y ?? 0)-circle.start.y)<1e-8)
         check(CGPoint(x: 9.02, y: 8.01), circle.end, circle.id)
         check(polygon.polygonVertices[0], polygon.polygonVertices[0], polygon.id)
         precondition(SketchPicking.hit(CGPoint(x: 20, y: 20), entities: entities, tolerance: 0.05) == nil)
         precondition(SketchPicking.hit(CGPoint(x: 1.06, y: 1.06), entities: [line], tolerance: 0.05) == nil)
         let centeredCircle = SketchEntity(tool: .circle,start: .zero,end: CGPoint(x: 1,y: 0))
-        precondition(SketchPicking.hit(.zero,entities: [centeredCircle],tolerance: 0.05)?.entityID == centeredCircle.id)
+        precondition(SketchPicking.hit(.zero,entities:[centeredCircle],tolerance:0.05)?.entityID != centeredCircle.id)
+        precondition(
+            SketchPicking.hit(
+                .zero,
+                entities:[centeredCircle],
+                tolerance:0.05,
+                revealedCircleCenters:Set([centeredCircle.id])
+            )?.entityID == centeredCircle.id
+        )
         var infinite = line; infinite.isInfinite = true
         precondition(SketchPicking.hit(CGPoint(x: 9,y: 1),entities: [infinite],tolerance: 0.05)?.entityID == infinite.id)
         precondition(SketchPicking.hit(CGPoint(x: 9,y: 1),entities: [line],tolerance: 0.05) == nil)
         let infiniteDiagonal = SketchEntity(tool: .line,start: CGPoint(x: 1,y: 1),end: CGPoint(x: 2,y: 2),isInfinite: true)
         precondition(SketchPicking.hit(.zero,entities: [infiniteDiagonal],tolerance: 0.05)?.entityID == infiniteDiagonal.id)
-        print("14 sketch picking checks passed")
+        print("16 sketch picking checks passed, including hidden/revealed circle centers")
     }
 }

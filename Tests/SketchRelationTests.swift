@@ -54,11 +54,17 @@ struct SketchRelationTests {
         precondition(abs(parallelResult[1].end.y-parallelResult[1].start.y) < 1e-7)
         precondition(abs(hypot(parallelResult[1].end.x-parallelResult[1].start.x,parallelResult[1].end.y-parallelResult[1].start.y)-2) < 1e-7)
         precondition(parallelResult[0] == reference)
+        let collinear = SketchLink(kind: .collinear,first: point(reference,.start),second: point(follower,.start))
+        let collinearResult = relationSolve([collinear])!
+        precondition(abs(collinearResult[1].start.y-reference.start.y)<1e-7)
+        precondition(abs(collinearResult[1].end.y-reference.start.y)<1e-7)
+        precondition(collinearResult[0] == reference)
         let perpendicularResult = relationSolve([perpendicular])!
         precondition(abs(perpendicularResult[1].end.x-perpendicularResult[1].start.x) < 1e-7)
         precondition(relationSolve([parallel,perpendicular]) == nil)
         follower.relations = [.fixed]
         precondition(relationSolve([parallel]) == nil)
+        precondition(relationSolve([collinear]) == nil)
         var circleReference = circle; circleReference.relations = [.fixed]
         var circleFollower = circle; circleFollower.id = UUID(); circleFollower.start = CGPoint(x: 8,y: 3); circleFollower.end = CGPoint(x: 11,y: 3)
         let equalRadius = SketchLink(kind: .equal,first: point(circleReference,.start),second: point(circleFollower,.start))
@@ -72,6 +78,16 @@ struct SketchRelationTests {
         let tangentResult = SketchRelationSolver.solve(original: [tangentLine,circleReference],proposed: [tangentLine,circleReference],links: [tangent],drivingID: circleReference.id)!
         precondition(abs(abs(tangentResult[0].start.y-circleReference.start.y)-1) < 1e-7)
         precondition(tangentResult[1] == circleReference)
+        let tangentArc=SketchEntity(tool:.arc,start:CGPoint(x:0,y:1),end:CGPoint(x:0,y:0),arcSweepRadians:.pi/2)
+        let arcLine=SketchEntity(tool:.line,start:CGPoint(x:-2,y:0),end:CGPoint(x:2,y:0),relations:[.fixed])
+        let lineArcTangent=SketchLink(kind:.tangent,first:point(arcLine,.start),second:point(tangentArc,.start))
+        let arcTangentResult=SketchRelationSolver.solve(
+            original:[arcLine,tangentArc],
+            proposed:[arcLine,tangentArc],
+            links:[lineArcTangent],
+            drivingID:arcLine.id
+        )!
+        precondition(abs(abs(arcTangentResult[1].start.y)-arcTangentResult[1].arcRadius)<1e-7)
         let circleTangent = SketchLink(kind: .tangent,first: point(circleReference,.start),second: point(circleFollower,.start))
         let tangentCircles = SketchRelationSolver.solve(original: [circleReference,circleFollower],proposed: [circleReference,circleFollower],links: [circleTangent],drivingID: circleReference.id)!
         let r0 = hypot(tangentCircles[0].end.x-tangentCircles[0].start.x,tangentCircles[0].end.y-tangentCircles[0].start.y)
@@ -136,6 +152,34 @@ struct SketchRelationTests {
         sizeDrag[0] = SketchEditing.drag(sizedCircle,handle: .radius,from: sizedCircle.end,to: CGPoint(x: 6,y: 4))
         let radiusLocked = SketchRelationSolver.solve(original: [sizedCircle],proposed: sizeDrag,links: [],drivingID: sizedCircle.id)!
         precondition(abs(hypot(radiusLocked[0].end.x-radiusLocked[0].start.x,radiusLocked[0].end.y-radiusLocked[0].start.y)-1) < 1e-8)
+        var sizedRectangle = SketchEntity(tool: .rectangle, start: .zero, end: CGPoint(x: 3,y: 2))
+        sizedRectangle.drivingWidth = 3
+        sizedRectangle.drivingHeight = 2
+        let cornerDrag = SketchEditing.drag(sizedRectangle, handle: .end, from: sizedRectangle.end, to: CGPoint(x: 7,y: 5))
+        let lockedRectangle = SketchRelationSolver.solve(original: [sizedRectangle], proposed: [cornerDrag], links: [], drivingID: sizedRectangle.id)![0]
+        precondition(abs(SketchParameter.width.value(in: lockedRectangle)-3)<1e-8)
+        precondition(abs(SketchParameter.height.value(in: lockedRectangle)-2)<1e-8)
+        var widerRectangle = SketchParameter.width.applying(4, to: sizedRectangle)!
+        widerRectangle.drivingWidth = 4
+        let resizedRectangle = SketchRelationSolver.solve(original: [sizedRectangle], proposed: [widerRectangle], links: [], drivingID: sizedRectangle.id)![0]
+        precondition(abs(SketchParameter.width.value(in: resizedRectangle)-4)<1e-8)
+        precondition(abs(SketchParameter.height.value(in: resizedRectangle)-2)<1e-8)
+        var rotatedRectangle = SketchEntity(tool: .rectangle, start: .zero,
+            end: CGPoint(x: 0,y: 2.8284271247461903),
+            rectangleCorners: [.zero, CGPoint(x: 1.4142135623730951,y: 1.4142135623730951),
+                CGPoint(x: 0,y: 2.8284271247461903), CGPoint(x: -1.4142135623730951,y: 1.4142135623730951)])
+        rotatedRectangle.drivingWidth = 2
+        rotatedRectangle.drivingHeight = 2
+        let rotatedDrag = SketchEditing.drag(rotatedRectangle, handle: .corner(2),
+            from: rotatedRectangle.end, to: CGPoint(x: 1,y: 4))
+        let lockedRotation = SketchRelationSolver.solve(original: [rotatedRectangle], proposed: [rotatedDrag], links: [], drivingID: rotatedRectangle.id)![0]
+        precondition(abs(SketchParameter.width.value(in: lockedRotation)-2)<1e-8)
+        precondition(abs(SketchParameter.height.value(in: lockedRotation)-2)<1e-8)
+        var invalidRectangle = sizedRectangle
+        invalidRectangle.drivingWidth = -1
+        precondition(SketchRelationSolver.solve(original: [invalidRectangle], proposed: [invalidRectangle], links: [], drivingID: nil) == nil)
+        var rectangleDocument = CADDocument(); rectangleDocument.entities = [resizedRectangle]
+        precondition(tryDecode(rectangleDocument) == rectangleDocument)
         var conflictingSize = reference; conflictingSize.drivingSize = 7
         precondition(SketchRelationSolver.solve(original: [reference],proposed: [conflictingSize],links: [],drivingID: reference.id) == nil)
         var resizedDimension = sizedLine; resizedDimension.drivingSize = 4
@@ -151,10 +195,79 @@ struct SketchRelationTests {
         precondition(SketchRelationSolver.solve(original: dimensionDocument.entities,proposed: dimensionDocument.entities,links: [],drivingID: nil) == dimensionDocument.entities)
         var invalidDimension = sizedLine; invalidDimension.drivingSize = -1
         precondition(SketchRelationSolver.solve(original: [invalidDimension],proposed: [invalidDimension],links: [],drivingID: nil) == nil)
+        func dimensionRef(_ entity:SketchEntity,_ position:SketchPointReference.Position?=nil)->SketchDimensionReference {
+            SketchDimensionReference(entityID:entity.id,point:position)
+        }
+        let dimensionalLine=SketchEntity(tool:.line,start:CGPoint(x:0,y:0),end:CGPoint(x:2,y:1))
+        let horizontalDimension=SketchDimensionConstraint(
+            first:dimensionRef(dimensionalLine,.start),
+            second:dimensionRef(dimensionalLine,.end),
+            kind:.horizontal,
+            value:4
+        )
+        let horizontalSolved=SketchRelationSolver.solve(
+            original:[dimensionalLine],proposed:[dimensionalLine],links:[],
+            dimensions:[horizontalDimension],drivingID:dimensionalLine.id
+        )!
+        precondition(abs(abs(horizontalSolved[0].end.x-horizontalSolved[0].start.x)-4)<1e-7)
+        let verticalDimension=SketchDimensionConstraint(
+            first:dimensionRef(dimensionalLine,.start),
+            second:dimensionRef(dimensionalLine,.end),
+            kind:.vertical,
+            value:3
+        )
+        let verticalSolved=SketchRelationSolver.solve(
+            original:[dimensionalLine],proposed:[dimensionalLine],links:[],
+            dimensions:[verticalDimension],drivingID:dimensionalLine.id
+        )!
+        precondition(abs(abs(verticalSolved[0].end.y-verticalSolved[0].start.y)-3)<1e-7)
+        let alignedDimension=SketchDimensionConstraint(
+            first:dimensionRef(dimensionalLine,.start),
+            second:dimensionRef(dimensionalLine,.end),
+            kind:.distance,
+            value:5
+        )
+        let alignedSolved=SketchRelationSolver.solve(
+            original:[dimensionalLine],proposed:[dimensionalLine],links:[],
+            dimensions:[alignedDimension],drivingID:dimensionalLine.id
+        )!
+        precondition(abs(hypot(alignedSolved[0].end.x-alignedSolved[0].start.x,alignedSolved[0].end.y-alignedSolved[0].start.y)-5)<1e-7)
+        let dimensionBase=SketchEntity(tool:.line,start:CGPoint(x:0,y:0),end:CGPoint(x:4,y:0),relations:[.fixed])
+        let dimensionPoint=SketchEntity(tool:.point,start:CGPoint(x:1,y:2),end:CGPoint(x:1,y:2))
+        let pointLineDimension=SketchDimensionConstraint(
+            first:dimensionRef(dimensionPoint,.start),
+            second:dimensionRef(dimensionBase),
+            kind:.distance,
+            value:3
+        )
+        let pointLineSolved=SketchRelationSolver.solve(
+            original:[dimensionBase,dimensionPoint],proposed:[dimensionBase,dimensionPoint],links:[],
+            dimensions:[pointLineDimension],drivingID:dimensionPoint.id
+        )!
+        precondition(abs(abs(pointLineSolved[1].start.y)-3)<1e-7)
+        let parallelDimensionLine=SketchEntity(tool:.line,start:CGPoint(x:0,y:2),end:CGPoint(x:4,y:2))
+        let lineLineDimension=SketchDimensionConstraint(
+            first:dimensionRef(dimensionBase),
+            second:dimensionRef(parallelDimensionLine),
+            kind:.distance,
+            value:3
+        )
+        let lineLineSolved=SketchRelationSolver.solve(
+            original:[dimensionBase,parallelDimensionLine],proposed:[dimensionBase,parallelDimensionLine],links:[],
+            dimensions:[lineLineDimension],drivingID:parallelDimensionLine.id
+        )!
+        let lineDY=lineLineSolved[1].end.y-lineLineSolved[1].start.y
+        precondition(abs(lineDY)<1e-7)
+        precondition(abs(abs(lineLineSolved[1].start.y)-3)<1e-7)
+        var pairDimensionDocument=CADDocument()
+        pairDimensionDocument.sketchPlane = .front
+        pairDimensionDocument.entities = [dimensionBase,parallelDimensionLine]
+        pairDimensionDocument.sketchDimensions = [lineLineDimension]
+        precondition(tryDecode(pairDimensionDocument) == pairDimensionDocument)
         var document = CADDocument(); document.entities = solved; document.sketchLinks = [join,center]
         precondition(tryDecode(document) == document)
         precondition(SketchRelationSolver.solve(original: [],proposed: [],links: [],drivingID: nil) == [])
-        print("Sketch relation tests passed: point chains, fixed anchors, parallel/perpendicular, equal length/radius, tangency, midpoints, points on lines/circles, driving dimensions, conflicts and persistence")
+        print("Sketch relation tests passed: point chains, fixed anchors, parallel/collinear/perpendicular, equal length/radius, tangency, midpoints, points on lines/circles, single and two-object driving dimensions, conflicts and persistence")
     }
     static func tryDecode(_ document: CADDocument) -> CADDocument {
         try! JSONDecoder().decode(CADDocument.self,from: JSONEncoder().encode(document))

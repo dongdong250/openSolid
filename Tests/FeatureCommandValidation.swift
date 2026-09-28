@@ -86,6 +86,15 @@ struct FeaturePreviewValidation {
         history.undo(); precondition(history.document.isSketchVisible(rootID))
         history.setBodyVisible(false); precondition(history.document.bodyVisible == false)
         history.undo(); precondition(history.document.bodyVisible != false)
+        history.selectedNormalSketchID=rootID; history.selectedEntityID=profile.id
+        history.selectedSolidFace=SketchSupport.reference(.front); history.selectedSolidFaceID=7
+        history.clearNormalSelection()
+        precondition(history.selectedNormalSketchID == nil && history.selectedEntityID == nil)
+        precondition(history.selectedSolidFace == nil && history.selectedSolidFaceID == nil)
+        history.setSketchVisible(rootID,false); precondition(!history.document.isSketchVisible(rootID))
+        history.setSketchVisible(rootID,true); precondition(history.document.isSketchVisible(rootID))
+        history.setBodyVisible(false); precondition(history.document.bodyVisible == false)
+        history.setBodyVisible(true); precondition(history.document.bodyVisible != false)
         let restored=try JSONDecoder().decode(CADDocument.self,from:JSONEncoder().encode(history.document))
         precondition(restored == history.document)
         let mesh=try GeometryService.shared.buildExtrusion(document:history.document)!
@@ -99,6 +108,243 @@ struct FeaturePreviewValidation {
         direct.selectedSolidFace=support
         direct.startSketch(); precondition(direct.isEditingSketch && !direct.isChoosingPlane && direct.document.sketchSupport == support)
         print("Normal sketch selection, pending feature selection, additive/cut history, rebuild, visibility persistence and direct face sketch passed")
+
+        let sketchEdit = WorkspaceModel()
+        sketchEdit.document = document
+        sketchEdit.document.extrusion = ExtrusionFeature(sourceEntityID: profile.id, depth: 2)
+        sketchEdit.enterSketchEditing(selecting: profile.id)
+        sketchEdit.setSketchParameter(.width, value: 5)
+        let editedVolume = try GeometryService.shared.buildExtrusion(document: sketchEdit.document)!.volume
+        precondition(abs(editedVolume - 40) < 1e-6)
+        let savedEdit = try JSONDecoder().decode(CADDocument.self, from: JSONEncoder().encode(sketchEdit.document))
+        let reopenedVolume = try GeometryService.shared.buildExtrusion(document: savedEdit)!.volume
+        precondition(abs(reopenedVolume - editedVolume) < 1e-6)
+        sketchEdit.undo()
+        let undoneVolume = try GeometryService.shared.buildExtrusion(document: sketchEdit.document)!.volume
+        precondition(abs(undoneVolume - 32) < 1e-6)
+        sketchEdit.redo()
+        let redoneVolume = try GeometryService.shared.buildExtrusion(document: sketchEdit.document)!.volume
+        precondition(abs(redoneVolume - 40) < 1e-6)
+        sketchEdit.enterSketchEditing(selecting: profile.id)
+        sketchEdit.startDimensionEdit()
+        sketchEdit.sketchDimensionValue = 6
+        sketchEdit.finishDimensionEdit()
+        precondition(sketchEdit.document.entities[0].drivingWidth == 6)
+        let drivenVolume = try GeometryService.shared.buildExtrusion(document: sketchEdit.document)!.volume
+        precondition(abs(drivenVolume - 48) < 1e-6)
+        sketchEdit.setSketchParameter(.width, value: 7)
+        precondition(sketchEdit.document.entities[0].drivingWidth == 7)
+        let updatedDrivenVolume = try GeometryService.shared.buildExtrusion(document: sketchEdit.document)!.volume
+        precondition(abs(updatedDrivenVolume - 56) < 1e-6)
+        sketchEdit.manageRelations()
+        precondition(sketchEdit.isManagingRelations && sketchEdit.isEditingSketch)
+        sketchEdit.finishSketch()
+        precondition(!sketchEdit.isManagingRelations)
+        print("Used sketch parameter edit rebuilt the body and survived undo/redo")
+
+        let rotated = SketchEntity(tool: .rectangle, start: .zero,
+            end: CGPoint(x: 0, y: 2.8284271247461903),
+            rectangleCorners: [.zero, CGPoint(x: 1.4142135623730951, y: 1.4142135623730951),
+                CGPoint(x: 0, y: 2.8284271247461903), CGPoint(x: -1.4142135623730951, y: 1.4142135623730951)])
+        let dimensions = WorkspaceModel()
+        dimensions.document.sketchPlane = .front
+        dimensions.document.entities = [rotated]
+        dimensions.enterSketchEditing(selecting: rotated.id)
+        dimensions.startDimensionEdit()
+        precondition(abs(dimensions.sketchDimensionValue - 2) < 1e-6)
+        dimensions.sketchDimensionValue = 3
+        dimensions.finishDimensionEdit()
+        precondition(abs(SketchParameter.width.value(in: dimensions.document.entities[0]) - 3) < 1e-6)
+        precondition(abs(SketchParameter.height.value(in: dimensions.document.entities[0]) - 2) < 1e-6)
+
+        let smartLine=SketchEntity(tool:.line,start:.zero,end:CGPoint(x:2,y:1))
+        let smartDimensions=WorkspaceModel()
+        smartDimensions.document.sketchPlane = .front
+        smartDimensions.document.entities=[smartLine]
+        smartDimensions.enterSketchEditing()
+        smartDimensions.startDimensionEdit()
+        smartDimensions.handleDimensionClick(at:CGPoint(x:1,y:0.5),screenPoint:CGPoint(x:100,y:100),tolerance:0.05)
+        smartDimensions.updateDimensionPlacement(CGPoint(x:1,y:2.5))
+        precondition(smartDimensions.dimensionDraft?.kind == .horizontal)
+        smartDimensions.handleDimensionClick(at:CGPoint(x:10,y:10),screenPoint:CGPoint(x:220,y:160),tolerance:0.05)
+        precondition(smartDimensions.dimensionEditorActive)
+        smartDimensions.sketchDimensionValue=4
+        smartDimensions.finishDimensionEdit()
+        precondition(smartDimensions.document.sketchDimensions?.count == 1)
+        precondition(abs(abs(smartDimensions.document.entities[0].end.x-smartDimensions.document.entities[0].start.x)-4)<1e-6)
+        precondition(smartDimensions.document.sketchDimensions?.first?.labelPosition != nil)
+        smartDimensions.undo()
+        precondition(smartDimensions.document.sketchDimensions == nil)
+        smartDimensions.redo()
+        precondition(smartDimensions.document.sketchDimensions?.count == 1)
+
+        let baseDistanceLine=SketchEntity(tool:.line,start:CGPoint(x:0,y:0),end:CGPoint(x:4,y:0),relations:[.fixed])
+        let movingDistanceLine=SketchEntity(tool:.line,start:CGPoint(x:0,y:2),end:CGPoint(x:4,y:2))
+        let pairDimensions=WorkspaceModel()
+        pairDimensions.document.sketchPlane = .front
+        pairDimensions.document.entities=[baseDistanceLine,movingDistanceLine]
+        pairDimensions.enterSketchEditing()
+        pairDimensions.startDimensionEdit()
+        pairDimensions.handleDimensionClick(at:CGPoint(x:2,y:0),screenPoint:CGPoint(x:80,y:80),tolerance:0.05)
+        pairDimensions.handleDimensionClick(at:CGPoint(x:2,y:2),screenPoint:CGPoint(x:80,y:120),tolerance:0.05)
+        precondition(pairDimensions.dimensionSelections.count == 2)
+        pairDimensions.updateDimensionPlacement(CGPoint(x:2,y:3))
+        precondition(pairDimensions.dimensionDraft?.kind == .distance)
+        pairDimensions.handleDimensionClick(at:CGPoint(x:8,y:8),screenPoint:CGPoint(x:200,y:180),tolerance:0.05)
+        precondition(pairDimensions.dimensionEditorActive)
+        pairDimensions.sketchDimensionValue=3
+        pairDimensions.finishDimensionEdit()
+        precondition(pairDimensions.document.sketchDimensions?.count == 1)
+        precondition(abs(abs(pairDimensions.document.entities[1].start.y)-3)<1e-6)
+
+        let circleDimension=WorkspaceModel()
+        let smartCircle=SketchEntity(tool:.circle,start:.zero,end:CGPoint(x:1,y:0))
+        circleDimension.document.sketchPlane = .front
+        circleDimension.document.entities=[smartCircle]
+        circleDimension.enterSketchEditing(selecting:smartCircle.id)
+        circleDimension.startDimensionEdit()
+        circleDimension.sketchDimensionValue=2
+        circleDimension.finishDimensionEdit()
+        precondition(abs(circleDimension.document.entities[0].drivingSize!-2)<1e-8)
+
+        let arcDimension=WorkspaceModel()
+        let smartArc=SketchEntity(tool:.arc,start:.zero,end:CGPoint(x:1,y:0),arcSweepRadians:.pi/2)
+        arcDimension.document.sketchPlane = .front
+        arcDimension.document.entities=[smartArc]
+        arcDimension.enterSketchEditing(selecting:smartArc.id)
+        arcDimension.startDimensionEdit()
+        arcDimension.sketchDimensionValue=1.5
+        arcDimension.finishDimensionEdit()
+        precondition(abs(arcDimension.document.entities[0].drivingSize!-1.5)<1e-8)
+        print("Interactive smart dimensions passed: line placement, two-line distance, circle radius and arc radius")
+
+        let firstLine = SketchEntity(tool: .line, start: .zero, end: CGPoint(x: 1, y: 0))
+        let secondLine = SketchEntity(tool: .line, start: CGPoint(x: 0, y: 1), end: CGPoint(x: 2, y: 1))
+        let relations = WorkspaceModel()
+        relations.document.sketchPlane = .front
+        relations.document.entities = [firstLine, secondLine]
+        relations.enterSketchEditing(selecting: firstLine.id)
+        relations.relationTargetID = secondLine.id
+        relations.addSketchLink(.parallel)
+        precondition(relations.document.sketchLinks?.count == 1)
+        relations.undo()
+        precondition(relations.document.sketchLinks == nil)
+        relations.redo()
+        precondition(relations.document.sketchLinks?.count == 1)
+        relations.deleteSketchLink(relations.document.sketchLinks![0].id)
+        precondition(relations.document.sketchLinks?.isEmpty == true)
+        print("Rotated rectangle dimensions and relation add/delete/undo/redo passed")
+
+        let relationMatrix=WorkspaceModel()
+        let matrixPoint=SketchEntity(tool:.point,start:CGPoint(x:0,y:1),end:CGPoint(x:0,y:1))
+        let matrixLine=SketchEntity(tool:.line,start:CGPoint(x:-2,y:0),end:CGPoint(x:2,y:0))
+        relationMatrix.document.sketchPlane = .front
+        relationMatrix.document.entities=[matrixPoint,matrixLine]
+        relationMatrix.enterSketchEditing()
+        relationMatrix.applyWorkspaceSelection(
+            .sketchPoint(SketchPointReference(entityID:matrixPoint.id,position:.start)),
+            additive:false
+        )
+        relationMatrix.applyWorkspaceSelection(.sketchEntity(matrixLine.id),additive:true)
+        precondition(Set(relationMatrix.availableSelectedPairRelations.map(\.label)) == Set(["重合","中点"]))
+        relationMatrix.addSketchLink(.pointOnLine)
+        precondition(relationMatrix.document.sketchLinks?.first?.kind == .pointOnLine)
+
+        let mixedRelations=WorkspaceModel()
+        let mixedCircle=SketchEntity(tool:.circle,start:CGPoint(x:0,y:1),end:CGPoint(x:1,y:1))
+        mixedRelations.document.sketchPlane = .front
+        mixedRelations.document.entities=[matrixLine,mixedCircle]
+        mixedRelations.enterSketchEditing()
+        mixedRelations.applyWorkspaceSelection(.sketchEntity(matrixLine.id),additive:false)
+        mixedRelations.applyWorkspaceSelection(.sketchEntity(mixedCircle.id),additive:true)
+        precondition(mixedRelations.availableSelectedPairRelations.map(\.kind) == [.tangent])
+
+        let offsetRelations=WorkspaceModel()
+        let offsetCircle=SketchEntity(tool:.circle,start:.zero,end:CGPoint(x:1,y:0))
+        offsetRelations.document.sketchPlane = .front
+        offsetRelations.document.entities=[offsetCircle]
+        offsetRelations.enterSketchEditing(selecting:offsetCircle.id)
+        offsetRelations.sketchOffsetDistance=0.25
+        offsetRelations.offsetSelectedSketchEntity()
+        let offsetCopy=offsetRelations.document.entities.last!
+        precondition(offsetCopy.id != offsetCircle.id)
+        precondition(offsetRelations.document.sketchLinks?.contains(where:{$0.kind == .concentric}) == true)
+        offsetRelations.applyWorkspaceSelection(.sketchEntity(offsetCircle.id),additive:false)
+        offsetRelations.applyWorkspaceSelection(.sketchEntity(offsetCopy.id),additive:true)
+        precondition(offsetRelations.selectedPairLinks.contains(where:{$0.kind == .concentric}))
+
+        let inferredRelations=WorkspaceModel()
+        var inferredCopy=offsetCircle
+        inferredCopy.id=UUID()
+        inferredCopy.end=CGPoint(x:2,y:0)
+        inferredRelations.document.sketchPlane = .front
+        inferredRelations.document.entities=[offsetCircle,inferredCopy]
+        inferredRelations.enterSketchEditing()
+        inferredRelations.applyWorkspaceSelection(.sketchEntity(offsetCircle.id),additive:false)
+        inferredRelations.applyWorkspaceSelection(.sketchEntity(inferredCopy.id),additive:true)
+        precondition(inferredRelations.selectedPairGeometricRelations.contains(where:{$0.contains("同心")}))
+
+        let pointLineSnap=WorkspaceModel()
+        let snapLine=SketchEntity(tool:.line,start:CGPoint(x:-2,y:0),end:CGPoint(x:2,y:0),relations:[.fixed])
+        let snapPoint=SketchEntity(tool:.point,start:CGPoint(x:0,y:1),end:CGPoint(x:0,y:1))
+        pointLineSnap.document.sketchPlane = .front
+        pointLineSnap.document.entities=[snapLine,snapPoint]
+        pointLineSnap.enterSketchEditing()
+        pointLineSnap.previewSketchDrag(from:snapPoint.start,to:CGPoint(x:0,y:0.02),tolerance:0.05)
+        pointLineSnap.finishSketchDrag()
+        precondition(pointLineSnap.document.sketchLinks?.contains(where:{$0.kind == .pointOnLine}) == true)
+        precondition(abs(pointLineSnap.document.entities.first(where:{$0.id == snapPoint.id})!.start.y)<1e-7)
+
+        let pointPointSnap=WorkspaceModel()
+        let fixedSnapPoint=SketchEntity(tool:.point,start:.zero,end:.zero,relations:[.fixed])
+        let movingSnapPoint=SketchEntity(tool:.point,start:CGPoint(x:1,y:0),end:CGPoint(x:1,y:0))
+        pointPointSnap.document.sketchPlane = .front
+        pointPointSnap.document.entities=[fixedSnapPoint,movingSnapPoint]
+        pointPointSnap.enterSketchEditing()
+        pointPointSnap.previewSketchDrag(from:movingSnapPoint.start,to:CGPoint(x:0.02,y:0),tolerance:0.05)
+        pointPointSnap.finishSketchDrag()
+        precondition(pointPointSnap.document.sketchLinks?.contains(where:{$0.kind == .coincident}) == true)
+        precondition(hypot(
+            pointPointSnap.document.entities.first(where:{$0.id == movingSnapPoint.id})!.start.x,
+            pointPointSnap.document.entities.first(where:{$0.id == movingSnapPoint.id})!.start.y
+        )<1e-7)
+
+        let reversePointLineSnap=WorkspaceModel()
+        let fixedPoint=SketchEntity(tool:.point,start:CGPoint(x:0,y:0),end:CGPoint(x:0,y:0),relations:[.fixed])
+        let bodyLine=SketchEntity(tool:.line,start:CGPoint(x:-2,y:0.2),end:CGPoint(x:2,y:0.2))
+        reversePointLineSnap.document.sketchPlane = .front
+        reversePointLineSnap.document.entities=[fixedPoint,bodyLine]
+        reversePointLineSnap.enterSketchEditing()
+        reversePointLineSnap.previewSketchDrag(from:CGPoint(x:0,y:0.2),to:CGPoint(x:0,y:0.02),tolerance:0.05)
+        reversePointLineSnap.finishSketchDrag()
+        precondition(reversePointLineSnap.document.sketchLinks?.contains(where:{$0.kind == .pointOnLine}) == true)
+        let reverseLine=reversePointLineSnap.document.entities.first(where:{$0.id == bodyLine.id})!
+        precondition(abs(reverseLine.start.y)<1e-7 && abs(reverseLine.end.y)<1e-7)
+
+        let circleLineSnap=WorkspaceModel()
+        let tangentLine=SketchEntity(tool:.line,start:CGPoint(x:-2,y:0),end:CGPoint(x:2,y:0),relations:[.fixed])
+        let tangentCircle=SketchEntity(tool:.circle,start:CGPoint(x:0,y:1),end:CGPoint(x:0.8,y:1))
+        circleLineSnap.document.sketchPlane = .front
+        circleLineSnap.document.entities=[tangentLine,tangentCircle]
+        circleLineSnap.enterSketchEditing()
+        circleLineSnap.previewSketchDrag(from:tangentCircle.end,to:CGPoint(x:1,y:1),tolerance:0.05)
+        circleLineSnap.finishSketchDrag()
+        precondition(circleLineSnap.document.sketchLinks?.contains(where:{$0.kind == .tangent}) == true)
+        let tangentResult=circleLineSnap.document.entities.first(where:{$0.id == tangentCircle.id})!
+        precondition(abs(hypot(tangentResult.end.x-tangentResult.start.x,tangentResult.end.y-tangentResult.start.y)-1)<1e-7)
+
+        let lineCircleSnap=WorkspaceModel()
+        let fixedCircle=SketchEntity(tool:.circle,start:.zero,end:CGPoint(x:1,y:0),relations:[.fixed])
+        let movingLine=SketchEntity(tool:.line,start:CGPoint(x:-2,y:0.8),end:CGPoint(x:2,y:0.8))
+        lineCircleSnap.document.sketchPlane = .front
+        lineCircleSnap.document.entities=[fixedCircle,movingLine]
+        lineCircleSnap.enterSketchEditing()
+        lineCircleSnap.previewSketchDrag(from:CGPoint(x:0,y:0.8),to:CGPoint(x:0,y:1.02),tolerance:0.05)
+        lineCircleSnap.finishSketchDrag()
+        precondition(lineCircleSnap.document.sketchLinks?.contains(where:{$0.kind == .tangent}) == true)
+        let movedLine=lineCircleSnap.document.entities.first(where:{$0.id == movingLine.id})!
+        precondition(abs(abs(movedLine.start.y)-1)<1e-7)
+        print("Relation matrix, concentric offset recognition, point-line coincidence and bidirectional tangent drag passed")
 
         try FileManager.default.createDirectory(atPath:"/tmp/opensolid-feature-panels",withIntermediateDirectories:true)
         for mode in ["extrusion","revolution","hole-type","hole-positions","pattern"] {

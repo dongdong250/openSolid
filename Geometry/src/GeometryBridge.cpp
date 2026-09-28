@@ -164,6 +164,38 @@ TopoDS_Face buildProfileFace(int32_t plane, int32_t profile, int32_t polygonSide
     return face;
 }
 
+TopoDS_Face buildSlotFace(const double *p) {
+    const int32_t plane=static_cast<int32_t>(p[20] != 0 ? OS_GEOMETRY_FRONT : p[1]);
+    const double ax=p[4],ay=p[5],bx=p[6],by=p[7],radius=p[3]/2;
+    const double sweep=p[35];
+    if (!std::isfinite(radius) || radius<=1e-8 || !std::isfinite(sweep) || !std::isfinite(p[33]) || !std::isfinite(p[34])) throw std::invalid_argument("槽口宽度或圆弧无效");
+    BRepBuilderAPI_MakePolygon polygon;
+    auto add=[&](double x,double y) { polygon.Add(planePoint(plane,x,y)); };
+    if (std::abs(sweep)<1e-8) {
+        const double dx=bx-ax,dy=by-ay,length=std::hypot(dx,dy);
+        if (length<=1e-8) throw std::invalid_argument("槽口两端点不能重合");
+        const double angle=std::atan2(dy,dx),pi=std::acos(-1.0);
+        for (int i=0;i<=64;++i) { const double t=angle-pi/2+pi*i/64; add(bx+radius*std::cos(t),by+radius*std::sin(t)); }
+        for (int i=0;i<=64;++i) { const double t=angle+pi/2+pi*i/64; add(ax+radius*std::cos(t),ay+radius*std::sin(t)); }
+    } else {
+        const double cx=p[33],cy=p[34],pathRadius=std::hypot(ax-cx,ay-cy),pi=std::acos(-1.0);
+        if (pathRadius<=radius+1e-8 || std::abs(sweep)>=2*pi) throw std::invalid_argument("圆弧槽口半径或角度无效");
+        const double start=std::atan2(ay-cy,ax-cx),end=start+sweep,sign=sweep>0 ? 1 : -1;
+        const int count=std::max(32,std::min(256,static_cast<int>(std::ceil(std::abs(sweep)*64))));
+        for (int i=0;i<=count;++i) { const double t=start+sweep*i/count; add(cx+(pathRadius+radius)*std::cos(t),cy+(pathRadius+radius)*std::sin(t)); }
+        const double endTangent=end+sign*pi/2;
+        for (int i=0;i<=32;++i) { const double t=endTangent-sign*pi/2+sign*pi*i/32; add(bx+radius*std::cos(t),by+radius*std::sin(t)); }
+        for (int i=0;i<=count;++i) { const double t=start+sweep*(1.0-static_cast<double>(i)/count); add(cx+(pathRadius-radius)*std::cos(t),cy+(pathRadius-radius)*std::sin(t)); }
+        const double startTangent=start-sign*pi/2;
+        for (int i=0;i<=32;++i) { const double t=startTangent-sign*pi/2+sign*pi*i/32; add(ax+radius*std::cos(t),ay+radius*std::sin(t)); }
+    }
+    polygon.Close();
+    if (!polygon.IsDone()) throw std::runtime_error("槽口轮廓构建失败");
+    BRepBuilderAPI_MakeFace face(polygon.Wire());
+    if (!face.IsDone()) throw std::runtime_error("槽口面构建失败");
+    return face.Face();
+}
+
 gp_Dir planeVDirection(int32_t plane) {
     switch (plane) {
         case OS_GEOMETRY_FRONT: return gp_Dir(0, 0, 1);
@@ -291,13 +323,14 @@ TopoDS_Shape parameterShape(const double *p, const TopoDS_Shape *base = nullptr,
             start=-1e-5; end=farthest+1e-5;
             if (end<=0) throw std::invalid_argument("贯穿方向未与实体相交，请反向");
         }
-        auto face=buildProfileFace(plane,profile,sides,p[4],p[5],p[6],p[7]);
+        auto face=profile == OS_GEOMETRY_SLOT ? buildSlotFace(p) : buildProfileFace(plane,profile,sides,p[4],p[5],p[6],p[7]);
         if (p[20] != 0) face=TopoDS::Face(BRepBuilderAPI_Transform(face,placement,Standard_True).Shape());
         face=TopoDS::Face(translated(face,direction*(offset+sign*start)));
         BRepPrimAPI_MakePrism prism(face,direction*(sign*(end-start)),Standard_True);
         prism.Build(); if (!prism.IsDone()) throw std::runtime_error("参数化拉伸失败");
         shape=prism.Shape();
         if (p[16]>0) {
+            if (profile == OS_GEOMETRY_SLOT) throw std::invalid_argument("槽口暂不支持薄壁拉伸");
             double inner[33]; std::copy(p,p+33,inner); inner[16]=0;
             const double thickness=p[16];
             if (p[17]>0) {
@@ -410,7 +443,9 @@ extern "C" int32_t os_geometry_build_features(const double *baseParameters,size_
     if (!output) { setError(error,capacity,"网格输出为空"); return 1; }
     *output={};
     try {
-        if (!baseParameters || baseCount != 33 || !std::isfinite(deflection) || deflection<=0) throw std::invalid_argument("特征参数或精度无效");
+        if (!baseParameters || (baseCount != 33 && baseCount != 36) || !std::isfinite(deflection) || deflection<=0) throw std::invalid_argument("特征参数或精度无效");
+        if ((baseParameters[2] == OS_GEOMETRY_SLOT) != (baseCount == 36)) throw std::invalid_argument("槽口参数长度无效");
+        if (baseCount == 36) for (size_t i=33;i<36;++i) if (!std::isfinite(baseParameters[i])) throw std::invalid_argument("槽口参数必须为有限数值");
         const auto base=parameterShape(baseParameters);
         auto shape=base;
         auto applyCut=[&](const TopoDS_Shape &cutter) {
@@ -435,12 +470,12 @@ extern "C" int32_t os_geometry_build_features(const double *baseParameters,size_
                 applyModifier(modifier+cursor+2,count,kind); cursor+=count+2;
             }
         } else if (modifierKind == 5) {
-            if (!modifier || modifierCount != 33) throw std::invalid_argument("追加凸台参数无效");
+            if (!modifier || (modifierCount != 33 && modifierCount != 36) || ((modifier[2] == OS_GEOMETRY_SLOT) != (modifierCount == 36))) throw std::invalid_argument("追加凸台参数无效");
             BRepAlgoAPI_Fuse fuse(shape,parameterShape(modifier)); fuse.Build();
             if (!fuse.IsDone() || fuse.Shape().IsNull()) throw std::runtime_error("凸台合并失败");
             shape=fuse.Shape();
         } else if (modifierKind == 1) {
-            if (!modifier || modifierCount != 33) throw std::invalid_argument("切除参数无效");
+            if (!modifier || (modifierCount != 33 && modifierCount != 36) || ((modifier[2] == OS_GEOMETRY_SLOT) != (modifierCount == 36))) throw std::invalid_argument("切除参数无效");
             applyCut(parameterShape(modifier,&shape,baseParameters));
         } else if (modifierKind == 2) {
             if (!modifier || (modifierCount != 3 && modifierCount != 8) || !std::isfinite(modifier[2]) || modifier[2]<=0 || modifier[1]<2 || modifier[1]>50 || modifier[0]<0 || modifier[0]>2) throw std::invalid_argument("阵列参数无效");

@@ -19,7 +19,8 @@ typedef enum OSGeometryProfile {
     OS_GEOMETRY_CIRCLE = 1,
     OS_GEOMETRY_POLYGON = 2,
     OS_GEOMETRY_REGULAR_POLYGON = 3,
-    OS_GEOMETRY_INSCRIBED_POLYGON = 4
+    OS_GEOMETRY_INSCRIBED_POLYGON = 4,
+    OS_GEOMETRY_SLOT = 5
 } OSGeometryProfile;
 
 typedef enum OSGeometryRevolutionAxis {

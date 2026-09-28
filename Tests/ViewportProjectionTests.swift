@@ -41,6 +41,14 @@ struct ViewportProjectionTests {
         let face=camera.face(at:camera.project(SIMD3<Float>(0.2,0,0.3),in:size),in:size,mesh:mesh)!
         precondition(abs(face.normal.y-1)<1e-6 && abs(face.origin.y)<1e-6)
         precondition(camera.face(at:CGPoint(x:5,y:5),in:size,mesh:mesh) == nil)
+        camera.align(to:.top)
+        let top=[CADPoint3D(x:-1,y:-1,z:1),CADPoint3D(x:1,y:-1,z:1),CADPoint3D(x:1,y:1,z:1),CADPoint3D(x:-1,y:1,z:1)]
+        let cover=ExtrusionMesh(triangles:[CADTriangle(a:top[0],b:top[1],c:top[2]),CADTriangle(a:top[0],b:top[2],c:top[3])],edges:[],volume:0)
+        let center=camera.project(SIMD3<Float>(0,0,0),in:size)
+        precondition(!camera.isVisible(SIMD3<Float>(0,0,0),at:center,in:size,mesh:cover))
+        precondition(camera.isVisible(SIMD3<Float>(0,0,1),at:center,in:size,mesh:cover))
+        precondition(camera.isVisible(SIMD3<Float>(0,0,2),at:center,in:size,mesh:cover))
+        precondition(camera.isVisible(SIMD3<Float>(0,0,0),at:center,in:size,mesh:nil))
         camera.align(to:face)
         let t=camera.sketchTransform(plane:.front,support:face,in:size)
         precondition(abs(t.a-1)<1e-6 && abs(t.d-1)<1e-6)

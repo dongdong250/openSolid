@@ -70,14 +70,42 @@ struct ViewportRefreshValidation {
             if let input=view as? SketchInputView { return input }
             return view.subviews.lazy.compactMap { input(in:$0) }.first
         }
-        func click(_ point:CGPoint) {
+        func click(_ point:CGPoint,flags:NSEvent.ModifierFlags=[]) {
             let target=input(in:root)!,location=target.convert(point,to:nil)
-            let down=NSEvent.mouseEvent(with:.leftMouseDown,location:location,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
-            let up=NSEvent.mouseEvent(with:.leftMouseUp,location:location,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:2,clickCount:1,pressure:0)!
+            let down=NSEvent.mouseEvent(with:.leftMouseDown,location:location,modifierFlags:flags,timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+            let up=NSEvent.mouseEvent(with:.leftMouseUp,location:location,modifierFlags:flags,timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:2,clickCount:1,pressure:0)!
             let hit=root.hitTest(root.superview?.convert(location,from:nil) ?? location)
             precondition(hit === target,"Viewport event was intercepted by \(String(describing:hit))")
             window.sendEvent(down); window.sendEvent(up); settle(window)
         }
+        let normalSelection=NormalSelectionCanvas(model:selection)
+        let activeSketch=selection.document.sketches.last!
+        let firstProfilePoint=normalSelection.screen(profile.end,sketch:activeSketch,size:size)
+        let originScreen=normalSelection.screen(.zero,sketch:activeSketch,size:size)
+        let xUnitScreen=normalSelection.screen(CGPoint(x:1,y:0),sketch:activeSketch,size:size)
+        let pixelsPerUnit=hypot(xUnitScreen.x-originScreen.x,xUnitScreen.y-originScreen.y)
+        precondition(pixelsPerUnit > 1)
+        let localOffset=36/pixelsPerUnit
+        let localRadius=6/pixelsPerUnit
+        let secondCandidate=[CGFloat(1),CGFloat(-1)].compactMap { direction -> (SketchEntity,CGPoint)? in
+            let centerX=profile.end.x+direction*localOffset
+            let entity=SketchEntity(tool:.circle,start:CGPoint(x:centerX,y:0),end:CGPoint(x:centerX+direction*localRadius,y:0))
+            let screen=normalSelection.screen(entity.end,sketch:activeSketch,size:size)
+            guard screen.x>12,screen.x<size.width-12,screen.y>12,screen.y<size.height-12,
+                  hypot(screen.x-firstProfilePoint.x,screen.y-firstProfilePoint.y)>20 else { return nil }
+            return (entity,screen)
+        }.first!
+        let secondProfile=secondCandidate.0
+        selection.document.entities.append(secondProfile)
+        click(firstProfilePoint)
+        click(secondCandidate.1,flags:.control)
+        precondition(selection.selectionItems.count == 2)
+        precondition(selection.isManagingRelations)
+        precondition(selection.selectedEntityID == profile.id && selection.relationTargetID == secondProfile.id)
+        selection.clearWorkspaceSelection()
+        selection.isManagingRelations=false
+        selection.selectedNormalSketchID=nil
+        selection.document.entities.removeAll { $0.id == secondProfile.id }
         selection.startCutExtrusion()
         precondition(selection.isEditingCutExtrusion && selection.cutExtrusionSourceID == nil)
         click(NormalSelectionCanvas(model:selection).screen(profile.end,sketch:selection.document.sketches.last!,size:size))
@@ -88,7 +116,63 @@ struct ViewportRefreshValidation {
         selection.startSketch(); settle(window)
         precondition(selection.isEditingSketch && !selection.isChoosingPlane && selection.document.sketchSupport != nil && selection.document.sketches.count == 3)
         window.orderOut(nil)
-        print("Native mouse events passed: normal sketch selection into pending feature and selected-face direct sketch creation")
+        print("Native Control mouse events passed: additive sketch selection, pending feature selection and selected-face direct sketch creation")
+
+        let solidSelection=WorkspaceModel()
+        let solidProfile=SketchEntity(tool:.rectangle,start:CGPoint(x:-1,y:-1),end:CGPoint(x:1,y:1))
+        solidSelection.document.sketchPlane = .top
+        solidSelection.document.entities=[solidProfile]
+        solidSelection.document.extrusion=ExtrusionFeature(sourceEntityID:solidProfile.id,depth:2)
+        let solidMesh=try GeometryService.shared.buildExtrusion(document:solidSelection.document)!
+        solidSelection.camera.fit(mesh:solidMesh,in:size)
+        let solidRoot=NSHostingView(rootView:CADViewport(model:solidSelection).frame(width:size.width,height:size.height))
+        let solidWindow=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:.borderless,backing:.buffered,defer:false)
+        solidWindow.contentView=solidRoot; solidWindow.orderFront(nil); settle(solidWindow)
+        let solidCanvas=NormalSelectionCanvas(model:solidSelection)
+        func solidInput()->SketchInputView { input(in:solidRoot)! }
+        func solidClick(_ point:CGPoint,flags:NSEvent.ModifierFlags=[]) {
+            let target=solidInput(),location=target.convert(point,to:nil)
+            let down=NSEvent.mouseEvent(with:.leftMouseDown,location:location,modifierFlags:flags,timestamp:0,windowNumber:solidWindow.windowNumber,context:nil,eventNumber:11,clickCount:1,pressure:1)!
+            let up=NSEvent.mouseEvent(with:.leftMouseUp,location:location,modifierFlags:flags,timestamp:0,windowNumber:solidWindow.windowNumber,context:nil,eventNumber:12,clickCount:1,pressure:0)!
+            solidWindow.sendEvent(down); solidWindow.sendEvent(up); settle(solidWindow)
+        }
+        let vertexPoint=(solidMesh.topologyVertices ?? []).compactMap { vertex -> CGPoint? in
+            let screen=solidSelection.camera.project(SIMD3(Float(vertex.x),Float(vertex.y),Float(vertex.z)),in:size)
+            guard screen.x >= 0,screen.x <= size.width,screen.y >= 0,screen.y <= size.height,
+                  let hit=solidCanvas.solidHover(screen,size:size) else { return nil }
+            if case .solidVertex=hit.item { return screen }
+            return nil
+        }.first!
+        let edgePoint=solidMesh.edges.compactMap { edge -> CGPoint? in
+            let midpoint=CADPoint3D(x:(edge.0.x+edge.1.x)/2,y:(edge.0.y+edge.1.y)/2,z:(edge.0.z+edge.1.z)/2)
+            let screen=solidSelection.camera.project(SIMD3(Float(midpoint.x),Float(midpoint.y),Float(midpoint.z)),in:size)
+            guard screen.x >= 0,screen.x <= size.width,screen.y >= 0,screen.y <= size.height,
+                  let hit=solidCanvas.solidHover(screen,size:size) else { return nil }
+            if case .solidEdge=hit.item { return screen }
+            return nil
+        }.first!
+        let facePoint=solidMesh.triangles.compactMap { triangle -> CGPoint? in
+            guard triangle.faceID != nil else { return nil }
+            let centroid=SIMD3<Float>(
+                Float((triangle.a.x+triangle.b.x+triangle.c.x)/3),
+                Float((triangle.a.y+triangle.b.y+triangle.c.y)/3),
+                Float((triangle.a.z+triangle.b.z+triangle.c.z)/3)
+            )
+            let screen=solidSelection.camera.project(centroid,in:size)
+            guard screen.x >= 0,screen.x <= size.width,screen.y >= 0,screen.y <= size.height,
+                  solidCanvas.solidHover(screen,size:size) == nil,
+                  solidSelection.camera.faceID(at:screen,in:size,mesh:solidMesh) != nil else { return nil }
+            return screen
+        }.first!
+        solidClick(vertexPoint)
+        solidClick(edgePoint,flags:.control)
+        solidClick(facePoint,flags:.control)
+        precondition(solidSelection.selectionItems.contains { if case .solidVertex=$0 { true } else { false } })
+        precondition(solidSelection.selectionItems.contains { if case .solidEdge=$0 { true } else { false } })
+        precondition(solidSelection.selectionItems.contains { if case .solidFace=$0 { true } else { false } })
+        precondition(solidSelection.selectionItems.count == 3 && solidSelection.isManagingRelations)
+        solidWindow.orderOut(nil)
+        print("Native Control mouse events passed: solid vertex, edge and face additive selection")
 
         let appearance=WorkspaceModel()
         appearance.document.sketchPlane = .top

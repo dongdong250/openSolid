@@ -73,6 +73,42 @@ private struct TreeRow: Identifiable {
     var id: String { title }
 }
 
+private enum WorkspaceSelectionItem: Hashable {
+    case sketchEntity(UUID)
+    case sketchPoint(SketchPointReference)
+    case solidFace(Int)
+    case solidEdge(Int)
+    case solidVertex(Int)
+
+    var sketchEntityID: UUID? {
+        switch self {
+        case .sketchEntity(let id): return id
+        case .sketchPoint(let point): return point.entityID
+        default: return nil
+        }
+    }
+
+    var dimensionReference: SketchDimensionReference? {
+        switch self {
+        case .sketchEntity(let id):
+            return SketchDimensionReference(entityID: id)
+        case .sketchPoint(let point):
+            return SketchDimensionReference(entityID: point.entityID, point: point.position)
+        default:
+            return nil
+        }
+    }
+}
+
+private struct SketchRelationOption: Identifiable {
+    let kind: SketchLink.Kind
+    let label: String
+    let link: SketchLink
+    var id: String {
+        "\(kind.rawValue)-\(link.first.entityID)-\(link.first.position.rawValue)-\(link.second.entityID)-\(link.second.position.rawValue)"
+    }
+}
+
 @MainActor
 @Observable
 private final class WorkspaceModel {
@@ -97,8 +133,12 @@ private final class WorkspaceModel {
     var selectedNormalSketchID: UUID?
     var selectedSolidFace: SketchSupport?
     var selectedSolidFaceID:Int?
+    var selectionItems: [WorkspaceSelectionItem] = []
+    var isPickingRevolutionAxis = false
     var studyProgress = 0.0
     var sidebarWidth = CADTheme.sidebarWidth
+    // Window-local: keep the auxiliary tree open when switching property sessions.
+    var isAuxiliaryFeatureTreeExpanded = false
     var studyHeight = CADTheme.studyHeight
     var camera = ViewportCamera()
     var document = CADDocument()
@@ -116,10 +156,17 @@ private final class WorkspaceModel {
     var sketchRectangleMethod: SketchRectangleMethod = .corner
     var selectedEntityID: UUID?
     var relationTargetID: UUID?
+    var relationAxisEntityID: UUID?
     var relationFirstPoint: SketchPointReference.Position = .start
     var relationSecondPoint: SketchPointReference.Position = .start
     var sketchSelectionPoint = CGPoint.zero
     var isEditingDimension = false
+    var dimensionIsAngle = false
+    var dimensionSelections: [SketchDimensionReference] = []
+    var dimensionDraft: SketchDimensionConstraint?
+    var dimensionEditorPoint = CGPoint.zero
+    var dimensionEditorActive = false
+    var isManagingRelations = false
     var sketchDimensionAxis: SketchDimensionAxis = .horizontal
     var sketchDimensionValue = 1.0
     var sketchOffsetDistance: Double = 0.2
@@ -279,8 +326,7 @@ private final class WorkspaceModel {
     var canRedo: Bool { !redoStack.isEmpty }
     var hasSelectedSketchEntity: Bool { isEditingSketch && selectedSketchEntity != nil }
     var canEditDimension: Bool {
-        guard hasSelectedSketchEntity, let selectedSketchEntity, !(selectedSketchEntity.relations ?? []).contains(.fixed) else { return false }
-        return selectedSketchEntity.tool != .select && selectedSketchEntity.tool != .slot && selectedSketchEntity.tool != .ellipse && selectedSketchEntity.tool != .arc && selectedSketchEntity.isInfinite != true && selectedSketchEntity.rectangleCorners == nil && selectedSketchEntity.polygonCircleMode == nil
+        isEditingSketch && !isEditingFeatureCommand
     }
     var canMeasureSelection: Bool { selectedSketchEntity != nil || document.extrusion != nil || document.revolution != nil }
     var canShowMassProperties: Bool { document.extrusion != nil || document.revolution != nil }
@@ -294,8 +340,8 @@ private final class WorkspaceModel {
         if let selectedEntityID,
            let selected = document.entities.first(where: { $0.id == selectedEntityID }),
            selected.isConstruction != true,
-           selected.tool == .rectangle || selected.tool == .circle || selected.tool == .polygon { return selected }
-        return document.entities.last(where: { $0.isConstruction != true && ($0.tool == .rectangle || $0.tool == .circle || $0.tool == .polygon) })
+           [.rectangle,.circle,.polygon,.slot].contains(selected.tool) { return selected }
+        return document.entities.last(where: { $0.isConstruction != true && [.rectangle,.circle,.polygon,.slot].contains($0.tool) })
     }
     var canExtrude: Bool {
         guard let entity = extrudableSketchEntity, entity.rectangleCorners == nil else { return false }
@@ -307,7 +353,7 @@ private final class WorkspaceModel {
         case .ellipse:
             return false
         case .slot:
-            return false
+            return (entity.slotWidth ?? 0) > 0.005 && hypot(entity.end.x-entity.start.x,entity.end.y-entity.start.y)>0.005
         case .polygon:
             if entity.polygonCircleMode != nil { return hypot(entity.end.x-entity.start.x,entity.end.y-entity.start.y) > 0.005 }
             return abs(entity.end.x - entity.start.x) > 0.005 && abs(entity.end.y - entity.start.y) > 0.005
@@ -325,8 +371,8 @@ private final class WorkspaceModel {
            selectedEntityID != baseSourceID,
            let selected = document.entities.first(where: { $0.id == selectedEntityID }),
            selected.isConstruction != true,
-           selected.tool == .rectangle || selected.tool == .circle || selected.tool == .polygon { return selected }
-        return document.entities.last(where: { $0.id != baseSourceID && $0.isConstruction != true && ($0.tool == .rectangle || $0.tool == .circle || $0.tool == .polygon) })
+           [.rectangle,.circle,.polygon,.slot].contains(selected.tool) { return selected }
+        return document.entities.last(where: { $0.id != baseSourceID && $0.isConstruction != true && [.rectangle,.circle,.polygon,.slot].contains($0.tool) })
     }
     var activeSketchMatchesBase: Bool {
         guard let source = document.extrusion?.sourceEntityID, let sketch=document.sketch(containing:source) else { return false }
@@ -401,6 +447,7 @@ private final class WorkspaceModel {
 
     private func prepareFeatureSession() {
         featurePreviewStepID=UUID()
+        isPickingRevolutionAxis=false
         isEditingExtrusion=false; isEditingRevolution=false; isEditingCutExtrusion=false
         isEditingCutRevolution=false; isEditingLinearPattern=false; isEditingHoleWizard=false
         holeDraft=nil; pendingSketchBeforeCreation=nil; showFeaturePreview=true; sketchCornerMode=nil
@@ -409,13 +456,348 @@ private final class WorkspaceModel {
     private var dragDocument: CADDocument?
     private var dragEntityID: UUID?
     private var dragHandle: SketchEditing.Handle = .body
+    private var pendingDragLink: SketchLink?
 
-    func previewSketchDrag(from start: CGPoint, to end: CGPoint, tolerance: CGFloat) {
+    private func dragSourcePoint(
+        entity:SketchEntity,
+        handle:SketchEditing.Handle
+    )->SketchPointReference.Position? {
+        switch handle {
+        case .start:
+            if entity.tool == .line || entity.tool == .point || entity.tool == .circle || entity.tool == .arc {
+                return .start
+            }
+        case .end:
+            if entity.tool == .line { return .end }
+        default:
+            break
+        }
+        return nil
+    }
+
+    private func pointPosition(
+        _ reference:SketchPointReference,
+        in entities:[SketchEntity]
+    )->CGPoint? {
+        guard let entity=entities.first(where:{$0.id == reference.entityID}) else { return nil }
+        return reference.position == .start ? entity.start : entity.end
+    }
+
+    private func applyingSnapPoint(
+        _ target:CGPoint,
+        to entity:SketchEntity,
+        position:SketchPointReference.Position
+    )->SketchEntity {
+        var result=entity
+        if position == .start {
+            if entity.tool == .circle || entity.tool == .arc {
+                let dx=target.x-entity.start.x,dy=target.y-entity.start.y
+                result.start=target
+                result.end=CGPoint(x:entity.end.x+dx,y:entity.end.y+dy)
+            } else {
+                result.start=target
+                if entity.tool == .point { result.end=target }
+            }
+        } else {
+            result.end=target
+        }
+        return result
+    }
+
+    private func closestPointOnLine(
+        _ point:CGPoint,
+        line:SketchEntity
+    )->CGPoint? {
+        guard line.tool == .line else { return nil }
+        let dx=line.end.x-line.start.x,dy=line.end.y-line.start.y
+        let lengthSquared=dx*dx+dy*dy
+        guard lengthSquared>1e-12 else { return nil }
+        let raw=((point.x-line.start.x)*dx+(point.y-line.start.y)*dy)/lengthSquared
+        let t=line.isInfinite == true ? raw : max(0,min(1,raw))
+        return CGPoint(x:line.start.x+t*dx,y:line.start.y+t*dy)
+    }
+
+    private func autoPointSnap(
+        source:SketchPointReference,
+        proposed:SketchEntity,
+        entities:[SketchEntity],
+        tolerance:CGFloat,
+        revealedCircleCenters:Set<UUID>
+    )->(SketchEntity,SketchLink)? {
+        guard let sourcePoint=pointPosition(source,in:entities.map {
+            $0.id == proposed.id ? proposed : $0
+        }) else { return nil }
+        var pointCandidates:[(CGFloat,CGPoint,SketchPointReference)]=[]
+        for entity in entities where entity.id != proposed.id {
+            func add(_ point:CGPoint,_ position:SketchPointReference.Position) {
+                let distance=hypot(sourcePoint.x-point.x,sourcePoint.y-point.y)
+                if distance<=tolerance {
+                    pointCandidates.append((
+                        distance,
+                        point,
+                        SketchPointReference(entityID:entity.id,position:position)
+                    ))
+                }
+            }
+            switch entity.tool {
+            case .line:
+                add(entity.start,.start); add(entity.end,.end)
+            case .point:
+                add(entity.start,.start)
+            case .circle:
+                if revealedCircleCenters.contains(entity.id) { add(entity.start,.start) }
+            case .arc:
+                add(entity.start,.start)
+            default:
+                break
+            }
+        }
+        if let nearest=pointCandidates.min(by:{$0.0<$1.0}) {
+            return (
+                applyingSnapPoint(nearest.1,to:proposed,position:source.position),
+                SketchLink(kind:.coincident,first:source,second:nearest.2)
+            )
+        }
+
+        var lineCandidates:[(CGFloat,CGPoint,SketchEntity)]=[]
+        for entity in entities where entity.id != proposed.id && entity.tool == .line {
+            guard let point=closestPointOnLine(sourcePoint,line:entity) else { continue }
+            let distance=hypot(sourcePoint.x-point.x,sourcePoint.y-point.y)
+            if distance<=tolerance { lineCandidates.append((distance,point,entity)) }
+        }
+        if let nearest=lineCandidates.min(by:{$0.0<$1.0}) {
+            return (
+                applyingSnapPoint(nearest.1,to:proposed,position:source.position),
+                SketchLink(
+                    kind:.pointOnLine,
+                    first:source,
+                    second:SketchPointReference(entityID:nearest.2.id,position:.start)
+                )
+            )
+        }
+
+        var circleCandidates:[(CGFloat,CGPoint,SketchEntity)]=[]
+        for entity in entities where entity.id != proposed.id && entity.tool == .circle {
+            let radius=hypot(entity.end.x-entity.start.x,entity.end.y-entity.start.y)
+            let dx=sourcePoint.x-entity.start.x,dy=sourcePoint.y-entity.start.y
+            let length=hypot(dx,dy)
+            guard length>1e-12 else { continue }
+            let boundary=CGPoint(
+                x:entity.start.x+dx*radius/length,
+                y:entity.start.y+dy*radius/length
+            )
+            let distance=abs(length-radius)
+            if distance<=tolerance { circleCandidates.append((distance,boundary,entity)) }
+        }
+        if let nearest=circleCandidates.min(by:{$0.0<$1.0}) {
+            return (
+                applyingSnapPoint(nearest.1,to:proposed,position:source.position),
+                SketchLink(
+                    kind:.pointOnCircle,
+                    first:source,
+                    second:SketchPointReference(entityID:nearest.2.id,position:.start)
+                )
+            )
+        }
+        return nil
+    }
+
+    private func tangentSnap(
+        original:SketchEntity,
+        proposed:SketchEntity,
+        handle:SketchEditing.Handle,
+        entities:[SketchEntity],
+        tolerance:CGFloat
+    )->(SketchEntity,SketchLink)? {
+        func round(_ entity:SketchEntity)->Bool { entity.tool == .circle || entity.tool == .arc }
+        func tangentContactIsOnGeometry(line:SketchEntity,roundEntity:SketchEntity)->Bool {
+            let dx=line.end.x-line.start.x,dy=line.end.y-line.start.y
+            let lengthSquared=dx*dx+dy*dy
+            guard lengthSquared>1e-12 else { return false }
+            let raw=((roundEntity.start.x-line.start.x)*dx+(roundEntity.start.y-line.start.y)*dy)/lengthSquared
+            if line.isInfinite != true && (raw < -1e-8 || raw > 1+1e-8) { return false }
+            let foot=CGPoint(x:line.start.x+raw*dx,y:line.start.y+raw*dy)
+            if roundEntity.tool == .arc {
+                let angle=atan2(foot.y-roundEntity.start.y,foot.x-roundEntity.start.x)
+                return roundEntity.arcContains(angle:angle)
+            }
+            return true
+        }
+        func link(_ first:SketchEntity,_ second:SketchEntity)->SketchLink {
+            SketchLink(
+                kind:.tangent,
+                first:SketchPointReference(entityID:first.id,position:.start),
+                second:SketchPointReference(entityID:second.id,position:.start)
+            )
+        }
+        if round(proposed) {
+            if proposed.tool == .arc,proposed.tangentAttachment != nil { return nil }
+            let radius=hypot(proposed.end.x-proposed.start.x,proposed.end.y-proposed.start.y)
+            guard radius>1e-8 else { return nil }
+            var candidates:[(CGFloat,SketchEntity,SketchEntity)]=[]
+            for lineEntity in entities where lineEntity.id != proposed.id && lineEntity.tool == .line {
+                let dx=lineEntity.end.x-lineEntity.start.x,dy=lineEntity.end.y-lineEntity.start.y
+                let length=hypot(dx,dy)
+                guard length>1e-8 else { continue }
+                let nx = -dy/length, ny = dx/length
+                let signed=(proposed.start.x-lineEntity.start.x)*nx+(proposed.start.y-lineEntity.start.y)*ny
+                let delta=abs(abs(signed)-radius)
+                guard delta<=tolerance else { continue }
+                var snapped=proposed
+                if handle == .radius {
+                    let direction=CGPoint(x:proposed.end.x-proposed.start.x,y:proposed.end.y-proposed.start.y)
+                    let current=hypot(direction.x,direction.y)
+                    guard current>1e-8 else { continue }
+                    let targetRadius=abs(signed)
+                    snapped.end=CGPoint(
+                        x:proposed.start.x+direction.x*targetRadius/current,
+                        y:proposed.start.y+direction.y*targetRadius/current
+                    )
+                } else if handle == .start {
+                    let targetSigned=signed >= 0 ? radius : -radius
+                    let shift=targetSigned-signed
+                    snapped.start=CGPoint(x:proposed.start.x+nx*shift,y:proposed.start.y+ny*shift)
+                    snapped.end=CGPoint(x:proposed.end.x+nx*shift,y:proposed.end.y+ny*shift)
+                } else {
+                    continue
+                }
+                guard tangentContactIsOnGeometry(line:lineEntity,roundEntity:snapped) else { continue }
+                candidates.append((delta,snapped,lineEntity))
+            }
+            if let nearest=candidates.min(by:{$0.0<$1.0}) {
+                return (nearest.1,link(nearest.1,nearest.2))
+            }
+        }
+
+        if proposed.tool == .line {
+            var candidates:[(CGFloat,SketchEntity,SketchEntity)]=[]
+            for roundEntity in entities where roundEntity.id != proposed.id && round(roundEntity) {
+                if roundEntity.tool == .arc,roundEntity.tangentAttachment != nil { continue }
+                let radius=hypot(roundEntity.end.x-roundEntity.start.x,roundEntity.end.y-roundEntity.start.y)
+                guard radius>1e-8 else { continue }
+                var snapped=proposed
+                if handle == .body {
+                    let dx=proposed.end.x-proposed.start.x,dy=proposed.end.y-proposed.start.y
+                    let length=hypot(dx,dy)
+                    guard length>1e-8 else { continue }
+                    let nx = -dy/length, ny = dx/length
+                    let signed=(roundEntity.start.x-proposed.start.x)*nx+(roundEntity.start.y-proposed.start.y)*ny
+                    let delta=abs(abs(signed)-radius)
+                    guard delta<=tolerance else { continue }
+                    let targetSigned=signed >= 0 ? radius : -radius
+                    let shift=signed-targetSigned
+                    snapped.start=CGPoint(x:proposed.start.x+nx*shift,y:proposed.start.y+ny*shift)
+                    snapped.end=CGPoint(x:proposed.end.x+nx*shift,y:proposed.end.y+ny*shift)
+                    guard tangentContactIsOnGeometry(line:snapped,roundEntity:roundEntity) else { continue }
+                    candidates.append((delta,snapped,roundEntity))
+                } else if handle == .start || handle == .end {
+                    let fixed=handle == .start ? proposed.end : proposed.start
+                    let moving=handle == .start ? proposed.start : proposed.end
+                    let vx=roundEntity.start.x-fixed.x,vy=roundEntity.start.y-fixed.y
+                    let distance=hypot(vx,vy)
+                    guard distance>radius+1e-8 else { continue }
+                    let ux=vx/distance,uy=vy/distance
+                    let angle=asin(min(1,max(-1,radius/distance)))
+                    let directions=[
+                        CGPoint(x:ux*cos(angle)-uy*sin(angle),y:ux*sin(angle)+uy*cos(angle)),
+                        CGPoint(x:ux*cos(-angle)-uy*sin(-angle),y:ux*sin(-angle)+uy*cos(-angle))
+                    ]
+                    let drag=CGPoint(x:moving.x-fixed.x,y:moving.y-fixed.y)
+                    let dragLength=hypot(drag.x,drag.y)
+                    guard dragLength>1e-8 else { continue }
+                    let dragUnit=CGPoint(x:drag.x/dragLength,y:drag.y/dragLength)
+                    let direction=directions.max {
+                        $0.x*dragUnit.x+$0.y*dragUnit.y < $1.x*dragUnit.x+$1.y*dragUnit.y
+                    }!
+                    let candidateMoving=CGPoint(
+                        x:fixed.x+direction.x*dragLength,
+                        y:fixed.y+direction.y*dragLength
+                    )
+                    let delta=hypot(candidateMoving.x-moving.x,candidateMoving.y-moving.y)
+                    guard delta<=tolerance else { continue }
+                    if handle == .start { snapped.start=candidateMoving }
+                    else { snapped.end=candidateMoving }
+                    guard tangentContactIsOnGeometry(line:snapped,roundEntity:roundEntity) else { continue }
+                    candidates.append((delta,snapped,roundEntity))
+                }
+            }
+            if let nearest=candidates.min(by:{$0.0<$1.0}) {
+                return (nearest.1,link(nearest.1,nearest.2))
+            }
+        }
+        return nil
+    }
+
+    private func lineBodyPointSnap(
+        proposed:SketchEntity,
+        entities:[SketchEntity],
+        tolerance:CGFloat,
+        revealedCircleCenters:Set<UUID>
+    )->(SketchEntity,SketchLink)? {
+        guard proposed.tool == .line else { return nil }
+        let dx=proposed.end.x-proposed.start.x,dy=proposed.end.y-proposed.start.y
+        let lengthSquared=dx*dx+dy*dy
+        guard lengthSquared>1e-12 else { return nil }
+        var candidates:[(CGFloat,SketchEntity,SketchPointReference)]=[]
+        for entity in entities where entity.id != proposed.id {
+            var points:[(CGPoint,SketchPointReference.Position)]=[]
+            switch entity.tool {
+            case .line:
+                points=[(entity.start,.start),(entity.end,.end)]
+            case .point:
+                points=[(entity.start,.start)]
+            case .circle:
+                if revealedCircleCenters.contains(entity.id) { points=[(entity.start,.start)] }
+            case .arc:
+                points=[(entity.start,.start)]
+            default:
+                break
+            }
+            for (point,position) in points {
+                let raw=((point.x-proposed.start.x)*dx+(point.y-proposed.start.y)*dy)/lengthSquared
+                if proposed.isInfinite != true && (raw < 0 || raw > 1) { continue }
+                let projection=CGPoint(x:proposed.start.x+raw*dx,y:proposed.start.y+raw*dy)
+                let distance=hypot(point.x-projection.x,point.y-projection.y)
+                guard distance<=tolerance else { continue }
+                let shift=CGPoint(x:point.x-projection.x,y:point.y-projection.y)
+                var snapped=proposed
+                snapped.start=CGPoint(x:proposed.start.x+shift.x,y:proposed.start.y+shift.y)
+                snapped.end=CGPoint(x:proposed.end.x+shift.x,y:proposed.end.y+shift.y)
+                candidates.append((
+                    distance,
+                    snapped,
+                    SketchPointReference(entityID:entity.id,position:position)
+                ))
+            }
+        }
+        guard let nearest=candidates.min(by:{$0.0<$1.0}) else { return nil }
+        return (
+            nearest.1,
+            SketchLink(
+                kind:.pointOnLine,
+                first:nearest.2,
+                second:SketchPointReference(entityID:proposed.id,position:.start)
+            )
+        )
+    }
+
+    func previewSketchDrag(
+        from start: CGPoint,
+        to end: CGPoint,
+        tolerance: CGFloat,
+        revealedCircleCenters: Set<UUID> = []
+    ) {
         guard sketchTool == .select, isEditingSketch else { return }
         if dragDocument == nil {
-            guard let id = SketchPicking.hit(start, entities: document.entities, tolerance: tolerance)?.entityID else { return }
+            guard let id = SketchPicking.hit(
+                start,
+                entities: document.entities,
+                tolerance: tolerance,
+                revealedCircleCenters: revealedCircleCenters
+            )?.entityID else { return }
             dragDocument = document
             dragEntityID = id
+            pendingDragLink=nil
             if let entity = document.entities.first(where: { $0.id == id }) {
                 dragHandle = SketchEditing.handle(at: start, entity: entity, tolerance: tolerance)
             }
@@ -426,40 +808,419 @@ private final class WorkspaceModel {
               let index = document.entities.firstIndex(where: { $0.id == dragEntityID }) else { return }
         guard let snapshot = dragDocument else { return }
         var proposed = snapshot.entities
-        proposed[index] = SketchEditing.drag(original, handle: dragHandle, from: start, to: end)
-        if let solved = SketchRelationSolver.solve(original: snapshot.entities, proposed: proposed, links: snapshot.sketchLinks ?? [], drivingID: dragEntityID) {
+        let rawDragged=SketchEditing.drag(original,handle:dragHandle,from:start,to:end)
+        var dragged=rawDragged
+        var autoLink:SketchLink?
+        if let position=dragSourcePoint(entity:original,handle:dragHandle) {
+            let source=SketchPointReference(entityID:original.id,position:position)
+            if let snapped=autoPointSnap(
+                source:source,
+                proposed:dragged,
+                entities:snapshot.entities,
+                tolerance:tolerance,
+                revealedCircleCenters:revealedCircleCenters
+            ) {
+                dragged=snapped.0
+                autoLink=snapped.1
+            }
+        }
+        if autoLink == nil,dragHandle == .body,
+           let snapped=lineBodyPointSnap(
+                proposed:dragged,
+                entities:snapshot.entities,
+                tolerance:tolerance,
+                revealedCircleCenters:revealedCircleCenters
+           ) {
+            dragged=snapped.0
+            autoLink=snapped.1
+        }
+        if autoLink == nil,
+           let tangent=tangentSnap(
+                original:original,
+                proposed:dragged,
+                handle:dragHandle,
+                entities:snapshot.entities,
+                tolerance:tolerance
+           ) {
+            dragged=tangent.0
+            autoLink=tangent.1
+        }
+        proposed[index]=dragged
+        var links=snapshot.sketchLinks ?? []
+        if let autoLink,!links.contains(where:{sameLink($0,autoLink)}) { links.append(autoLink) }
+        if let solved = SketchRelationSolver.solve(
+            original: snapshot.entities,
+            proposed: proposed,
+            links: links,
+            dimensions: snapshot.sketchDimensions ?? [],
+            drivingID: dragEntityID
+        ) {
             document.entities = solved
+            pendingDragLink=autoLink
+        } else if autoLink != nil {
+            proposed[index]=rawDragged
+            if let solved=SketchRelationSolver.solve(
+                original:snapshot.entities,
+                proposed:proposed,
+                links:snapshot.sketchLinks ?? [],
+                dimensions:snapshot.sketchDimensions ?? [],
+                drivingID:dragEntityID
+            ) {
+                document.entities=solved
+                pendingDragLink=nil
+            } else {
+                notice="关系存在冲突，无法完成本次拖动。"
+            }
         } else { notice = "关系存在冲突，无法完成本次拖动。" }
     }
 
     func finishSketchDrag() {
-        if let original = dragDocument, original != document {
-            undoStack.append(original)
-            redoStack.removeAll()
+        if let original = dragDocument, original != document || pendingDragLink != nil {
+            var candidate=document
+            if let pendingDragLink {
+                var links=candidate.sketchLinks ?? []
+                if !links.contains(where:{sameLink($0,pendingDragLink)}) { links.append(pendingDragLink) }
+                candidate.sketchLinks=links
+                if let solved=SketchRelationSolver.solve(
+                    original:candidate.entities,
+                    proposed:candidate.entities,
+                    links:links,
+                    dimensions:candidate.sketchDimensions ?? [],
+                    drivingID:dragEntityID
+                ) {
+                    candidate.entities=solved
+                } else {
+                    candidate=original
+                }
+            }
+            if candidate != original,validateSketchRebuild(candidate) {
+                undoStack.append(original)
+                redoStack.removeAll()
+                document=candidate
+                if let pendingDragLink {
+                    notice=pendingDragLink.kind == .pointOnLine
+                        ? "已自动添加重合关系。"
+                        : "已自动添加\(pendingDragLink.kind.rawValue)关系。"
+                }
+            } else {
+                document = original
+            }
         }
         dragDocument = nil
         dragEntityID = nil
+        pendingDragLink=nil
     }
 
     var selectedSketchEntity: SketchEntity? {
         document.entities.first { $0.id == selectedEntityID }
     }
 
+    var selectedSketchItems: [WorkspaceSelectionItem] {
+        selectionItems.filter { $0.sketchEntityID != nil }
+    }
+
+    func isSketchEntitySelected(_ id: UUID) -> Bool {
+        selectionItems.contains { $0.sketchEntityID == id }
+    }
+
+    func isSketchPointSelected(_ reference: SketchPointReference) -> Bool {
+        selectionItems.contains(.sketchPoint(reference))
+    }
+
+    func isSolidFaceSelected(_ id: Int) -> Bool { selectionItems.contains(.solidFace(id)) }
+    func isSolidEdgeSelected(_ id: Int) -> Bool { selectionItems.contains(.solidEdge(id)) }
+    func isSolidVertexSelected(_ index: Int) -> Bool { selectionItems.contains(.solidVertex(index)) }
+    var selectedCircleCenterIDs:Set<UUID> {
+        Set(selectionItems.compactMap { item in
+            guard case .sketchPoint(let point)=item,point.position == .start,
+                  document.entities.first(where:{$0.id == point.entityID})?.tool == .circle else { return nil }
+            return point.entityID
+        })
+    }
+
+    private func sketchEntity(for item:WorkspaceSelectionItem)->SketchEntity? {
+        guard let id=item.sketchEntityID else { return nil }
+        return document.entities.first(where:{$0.id == id})
+    }
+
+    private func explicitPoint(for item:WorkspaceSelectionItem)->SketchPointReference? {
+        if case .sketchPoint(let point)=item { return point }
+        return nil
+    }
+
+    private func selectedSketchPair()->(WorkspaceSelectionItem,WorkspaceSelectionItem)? {
+        let items=selectionItems.filter { $0.sketchEntityID != nil }
+        guard items.count >= 2 else { return nil }
+        return (items[0],items[1])
+    }
+
+    private func selectedPairLink(_ kind:SketchLink.Kind)->SketchLink? {
+        guard let (firstItem,secondItem)=selectedSketchPair(),
+              let firstEntity=sketchEntity(for:firstItem),
+              let secondEntity=sketchEntity(for:secondItem),
+              firstEntity.id != secondEntity.id else { return nil }
+        let firstPoint=explicitPoint(for:firstItem)
+        let secondPoint=explicitPoint(for:secondItem)
+        let firstWhole = firstPoint == nil
+        let secondWhole = secondPoint == nil
+
+        func pointLine(
+            point:SketchPointReference?,
+            lineEntity:SketchEntity,
+            pointIsFirst:Bool
+        )->SketchLink? {
+            guard let point,lineEntity.tool == .line else { return nil }
+            return SketchLink(
+                kind:kind,
+                first:point,
+                second:SketchPointReference(entityID:lineEntity.id,position:.start)
+            )
+        }
+
+        switch kind {
+        case .coincident,.horizontal,.vertical:
+            guard let firstPoint,let secondPoint else { return nil }
+            return SketchLink(kind:kind,first:firstPoint,second:secondPoint)
+        case .pointOnLine,.midpoint:
+            if firstPoint != nil,secondWhole {
+                return pointLine(point:firstPoint,lineEntity:secondEntity,pointIsFirst:true)
+            }
+            if secondPoint != nil,firstWhole {
+                return pointLine(point:secondPoint,lineEntity:firstEntity,pointIsFirst:false)
+            }
+            return nil
+        case .pointOnCircle:
+            if let firstPoint,secondWhole,secondEntity.tool == .circle {
+                return SketchLink(
+                    kind:kind,
+                    first:firstPoint,
+                    second:SketchPointReference(entityID:secondEntity.id,position:.start)
+                )
+            }
+            if let secondPoint,firstWhole,firstEntity.tool == .circle {
+                return SketchLink(
+                    kind:kind,
+                    first:secondPoint,
+                    second:SketchPointReference(entityID:firstEntity.id,position:.start)
+                )
+            }
+            return nil
+        case .parallel,.collinear,.perpendicular,.equal,.concentric,.tangent,.internalTangent:
+            guard firstWhole,secondWhole,
+                  SketchNonlinearSolver.supports(kind,first:firstEntity,second:secondEntity) else { return nil }
+            return SketchLink(
+                kind:kind,
+                first:SketchPointReference(entityID:firstEntity.id,position:.start),
+                second:SketchPointReference(entityID:secondEntity.id,position:.start)
+            )
+        case .symmetry:
+            guard let firstPoint,let secondPoint else { return nil }
+            return SketchLink(
+                kind:kind,
+                first:firstPoint,
+                second:secondPoint,
+                axisEntityID:relationAxisEntityID
+            )
+        }
+    }
+
+    var availableSelectedPairRelations:[SketchRelationOption] {
+        guard let (firstItem,secondItem)=selectedSketchPair(),
+              let firstEntity=sketchEntity(for:firstItem),
+              let secondEntity=sketchEntity(for:secondItem) else { return [] }
+        let firstPoint=explicitPoint(for:firstItem)
+        let secondPoint=explicitPoint(for:secondItem)
+        let firstWhole=firstPoint == nil
+        let secondWhole=secondPoint == nil
+        let round:(SketchEntity)->Bool = { $0.tool == .circle || $0.tool == .arc }
+        var kinds:[SketchLink.Kind]=[]
+        if firstPoint != nil && secondPoint != nil {
+            kinds=[.coincident,.horizontal,.vertical,.symmetry]
+        } else if (firstPoint != nil && secondWhole && secondEntity.tool == .line) ||
+                    (secondPoint != nil && firstWhole && firstEntity.tool == .line) {
+            kinds=[.pointOnLine,.midpoint]
+        } else if (firstPoint != nil && secondWhole && secondEntity.tool == .circle) ||
+                    (secondPoint != nil && firstWhole && firstEntity.tool == .circle) {
+            kinds=[.pointOnCircle]
+        } else if firstWhole && secondWhole && firstEntity.tool == .line && secondEntity.tool == .line {
+            kinds=[.parallel,.collinear,.perpendicular,.equal]
+        } else if firstWhole && secondWhole && round(firstEntity) && round(secondEntity) {
+            kinds=[.concentric,.equal,.tangent,.internalTangent]
+        } else if firstWhole && secondWhole &&
+                    ((firstEntity.tool == .line && round(secondEntity)) ||
+                     (secondEntity.tool == .line && round(firstEntity))) {
+            kinds=[.tangent]
+        }
+        return kinds.compactMap { kind in
+            if kind == .midpoint {
+                let line = firstEntity.tool == .line ? firstEntity : secondEntity
+                guard line.isInfinite != true else { return nil }
+            }
+            if kind == .equal,
+               firstEntity.tool == .line && secondEntity.tool == .line,
+               (firstEntity.isInfinite == true || secondEntity.isInfinite == true) {
+                return nil
+            }
+            guard let link=selectedPairLink(kind) else { return nil }
+            let label = kind == .pointOnLine ? "重合" :
+                        kind == .pointOnCircle ? "重合" : kind.rawValue
+            return SketchRelationOption(kind:kind,label:label,link:link)
+        }
+    }
+
+    private func sameLink(_ lhs:SketchLink,_ rhs:SketchLink)->Bool {
+        guard lhs.kind == rhs.kind else { return false }
+        if lhs.first == rhs.first && lhs.second == rhs.second { return true }
+        return lhs.kind.isSymmetric && lhs.first == rhs.second && lhs.second == rhs.first
+    }
+
+    func selectedPairHasLink(_ link:SketchLink)->Bool {
+        (document.sketchLinks ?? []).contains { sameLink($0,link) }
+    }
+
+    var selectedPairLinks:[SketchLink] {
+        (document.sketchLinks ?? []).filter { existing in
+            guard let expected=selectedPairLink(existing.kind) else { return false }
+            return sameLink(existing,expected)
+        }
+    }
+
+    var selectedPairGeometricRelations:[String] {
+        availableSelectedPairRelations.compactMap { option in
+            guard !selectedPairHasLink(option.link) else { return nil }
+            var links=document.sketchLinks ?? []
+            links.append(option.link)
+            guard let solved=SketchRelationSolver.solve(
+                original:document.entities,
+                proposed:document.entities,
+                links:links,
+                dimensions:document.sketchDimensions ?? [],
+                drivingID:nil
+            ) else { return nil }
+            let unchanged=zip(solved,document.entities).allSatisfy {
+                hypot($0.start.x-$1.start.x,$0.start.y-$1.start.y)<1e-6 &&
+                hypot($0.end.x-$1.end.x,$0.end.y-$1.end.y)<1e-6
+            }
+            return unchanged ? "\(option.label)（几何满足，未约束）" : nil
+        }
+    }
+
+    func clearWorkspaceSelection() {
+        selectionItems.removeAll()
+        selectedEntityID = nil
+        relationTargetID = nil
+        selectedSolidFace = nil
+        selectedSolidFaceID = nil
+    }
+
+    private func syncLegacySelectionState() {
+        let sketchReferences = selectionItems.compactMap(\.dimensionReference)
+        selectedEntityID = sketchReferences.first?.entityID
+
+        var first = sketchReferences.first
+        var second = sketchReferences.dropFirst().first
+        if let a = first, let b = second, a.point == nil, b.point != nil {
+            first = b
+            second = a
+        }
+        relationTargetID = second?.entityID
+        relationFirstPoint = first?.point ?? .start
+        relationSecondPoint = second?.point ?? .start
+
+        selectedSolidFaceID = selectionItems.reversed().compactMap {
+            if case .solidFace(let id) = $0 { return id }
+            return nil
+        }.first
+    }
+
+    func applyWorkspaceSelection(_ item: WorkspaceSelectionItem, additive: Bool) {
+        if additive {
+            if let index = selectionItems.firstIndex(of: item) { selectionItems.remove(at: index) }
+            else { selectionItems.append(item) }
+        } else {
+            selectionItems = [item]
+        }
+        syncLegacySelectionState()
+
+        if selectionItems.count >= 2 {
+            isManagingRelations = true
+            isEditingDimension = false
+            managerTab = .property
+        } else if isManagingRelations && selectionItems.isEmpty {
+            isManagingRelations = false
+        }
+    }
+
+    func sketchSelectionItem(
+        at cursor: CGPoint,
+        tolerance: CGFloat,
+        revealedCircleCenters: Set<UUID> = []
+    ) -> WorkspaceSelectionItem? {
+        guard let hit = SketchPicking.hit(
+                cursor,
+                entities: document.entities,
+                tolerance: tolerance,
+                revealedCircleCenters: revealedCircleCenters
+              ),
+              let id = hit.entityID,
+              let entity = document.entities.first(where: { $0.id == id }) else { return nil }
+
+        func near(_ point: CGPoint) -> Bool { hypot(cursor.x-point.x,cursor.y-point.y) <= tolerance }
+        switch entity.tool {
+        case .line:
+            if near(entity.start) { return .sketchPoint(SketchPointReference(entityID:id,position:.start)) }
+            if near(entity.end) { return .sketchPoint(SketchPointReference(entityID:id,position:.end)) }
+        case .point:
+            return .sketchPoint(SketchPointReference(entityID:id,position:.start))
+        case .circle:
+            if near(entity.start) { return .sketchPoint(SketchPointReference(entityID:id,position:.start)) }
+        default:
+            break
+        }
+        return .sketchEntity(id)
+    }
+
     func addSketchLink(_ kind: SketchLink.Kind) {
+        if let pairLink=selectedPairLink(kind) {
+            addSketchLink(pairLink)
+            return
+        }
         guard let id = selectedEntityID, let target = relationTargetID, id != target else { return }
+        var axisEntityID: UUID? = nil
+        if kind == .symmetry {
+            guard let axis = relationAxisEntityID else {
+                notice = "对称关系需要选择对称轴（一条直线）。"
+                return
+            }
+            axisEntityID = axis
+        }
         let link = SketchLink(kind: kind,
             first: SketchPointReference(entityID: id,position: relationFirstPoint),
-            second: SketchPointReference(entityID: target,position: relationSecondPoint))
+            second: SketchPointReference(entityID: target,position: relationSecondPoint),
+            axisEntityID: axisEntityID)
+        addSketchLink(link)
+    }
+
+    func addSketchLink(_ link:SketchLink) {
         var links = document.sketchLinks ?? []
-        guard !links.contains(where: { $0.kind == kind && (($0.first == link.first && $0.second == link.second) || (kind.isSymmetric && $0.first == link.second && $0.second == link.first)) }) else { return }
+        guard !links.contains(where:{ sameLink($0,link) }) else { return }
         links.append(link)
-        guard let solved = SketchRelationSolver.solve(original: document.entities,proposed: document.entities,links: links,drivingID: target) else {
+        guard let solved = SketchRelationSolver.solve(
+            original: document.entities,
+            proposed: document.entities,
+            links: links,
+            dimensions: document.sketchDimensions ?? [],
+            drivingID: link.second.entityID
+        ) else {
             notice = "关系无效或与固定关系冲突。"
             return
         }
+        var candidate = document
+        candidate.entities = solved
+        candidate.sketchLinks = links
+        guard validateSketchRebuild(candidate) else { return }
         recordDocumentEdit()
-        document.entities = solved
-        document.sketchLinks = links
+        document = candidate
     }
 
     func deleteSketchLink(_ id: UUID) {
@@ -467,24 +1228,68 @@ private final class WorkspaceModel {
         document.sketchLinks?.removeAll { $0.id == id }
     }
 
+    func deleteSketchDimension(_ id:UUID) {
+        guard document.sketchDimensions?.contains(where:{$0.id == id}) == true else { return }
+        var candidate=document
+        candidate.sketchDimensions?.removeAll { $0.id == id }
+        guard let solved=SketchRelationSolver.solve(
+            original:document.entities,
+            proposed:document.entities,
+            links:candidate.sketchLinks ?? [],
+            dimensions:candidate.sketchDimensions ?? [],
+            drivingID:nil
+        ) else { return }
+        candidate.entities=solved
+        recordDocumentEdit()
+        document=candidate
+    }
+
     @discardableResult
     private func commitSketchEntityEdit(at index: Int, entity: SketchEntity) -> Bool {
         var proposed = document.entities
         proposed[index] = entity
-        guard let solved = SketchRelationSolver.solve(original: document.entities,proposed: proposed,links: document.sketchLinks ?? [],drivingID: entity.id) else {
+        guard let solved = SketchRelationSolver.solve(
+            original: document.entities,
+            proposed: proposed,
+            links: document.sketchLinks ?? [],
+            dimensions: document.sketchDimensions ?? [],
+            drivingID: entity.id
+        ) else {
             notice = "参数与已有关系冲突，未修改草图。"
             return false
         }
         guard solved != document.entities else { return true }
+        var candidate = document
+        candidate.entities = solved
+        guard validateSketchRebuild(candidate) else { return false }
         recordDocumentEdit()
-        document.entities = solved
+        document = candidate
         return true
+    }
+
+    @discardableResult
+    private func validateSketchRebuild(_ candidate: CADDocument) -> Bool {
+        let hasFeatures = candidate.extrusion != nil || candidate.revolution != nil ||
+                          candidate.cutExtrusion != nil || candidate.cutRevolution != nil ||
+                          candidate.hole != nil || candidate.linearPattern != nil ||
+                          (candidate.additionalFeatures?.isEmpty == false)
+        guard hasFeatures else { return true }
+        do {
+            guard try GeometryService.shared.buildExtrusion(document: candidate) != nil else {
+                notice = "草图修改未应用：实体无法重建。请检查轮廓是否闭合或是否与其他特征冲突。"
+                return false
+            }
+            return true
+        } catch {
+            notice = "草图修改未应用：\(error.localizedDescription)"
+            return false
+        }
     }
 
     func setSketchRelation(_ relation: SketchRelationKind, enabled: Bool) {
         guard let index = document.entities.firstIndex(where: { $0.id == selectedEntityID }) else { return }
         var entity = document.entities[index]
-        guard relation == .fixed || entity.tool == .line || entity.tool == .circle || entity.tool == .point else { return }
+        guard relation == .fixed || entity.tool == .line || entity.tool == .circle || entity.tool == .point || entity.tool == .arc else { return }
         guard !enabled || relation == .fixed || !(entity.relations ?? []).contains(.fixed) else { return }
         var relations = entity.relations ?? []
         relations.removeAll { $0 == relation }
@@ -496,6 +1301,11 @@ private final class WorkspaceModel {
             relations.append(relation)
         }
         entity.relations = relations
+        if enabled && relation == .fixed {
+            entity.drivingSize = nil
+            entity.drivingWidth = nil
+            entity.drivingHeight = nil
+        }
         commitSketchEntityEdit(at: index,entity: SketchEditing.enforce(entity))
     }
 
@@ -526,19 +1336,33 @@ private final class WorkspaceModel {
 
     func setDrivingSize(_ enabled: Bool) {
         guard let index = document.entities.firstIndex(where: { $0.id == selectedEntityID }),
-              (document.entities[index].tool == .line && document.entities[index].isInfinite != true) || document.entities[index].tool == .circle else { return }
+              (document.entities[index].tool == .line && document.entities[index].isInfinite != true) || document.entities[index].tool == .circle || document.entities[index].tool == .arc else { return }
         var entity = document.entities[index]
-        entity.drivingSize = enabled ? Double(hypot(entity.end.x-entity.start.x,entity.end.y-entity.start.y)) : nil
+        if entity.tool == .arc {
+            entity.drivingSize = enabled ? Double(entity.arcRadius) : nil
+        } else {
+            entity.drivingSize = enabled ? Double(hypot(entity.end.x-entity.start.x,entity.end.y-entity.start.y)) : nil
+        }
         commitSketchEntityEdit(at: index,entity: entity)
+    }
+
+    func removeRectangleDrivingDimension(_ axis: SketchDimensionAxis, entityID: UUID? = nil) {
+        guard let index = document.entities.firstIndex(where: { $0.id == (entityID ?? selectedEntityID) && $0.tool == .rectangle }) else { return }
+        var entity = document.entities[index]
+        if axis == .horizontal { entity.drivingWidth = nil }
+        else { entity.drivingHeight = nil }
+        commitSketchEntityEdit(at: index, entity: entity)
     }
 
     func setSketchParameter(_ parameter: SketchParameter, value: Double) {
         guard let index = document.entities.firstIndex(where: { $0.id == selectedEntityID }),
               var updated = parameter.applying(value, to: document.entities[index]),
               updated != document.entities[index] else { return }
-        if updated.drivingSize != nil && ((updated.tool == .line && parameter == .length) || (updated.tool == .circle && parameter == .radius)) {
+        if updated.drivingSize != nil && ((updated.tool == .line && parameter == .length) || (updated.tool == .circle && parameter == .radius) || (updated.tool == .arc && parameter == .radius)) {
             updated.drivingSize = value
         }
+        if updated.tool == .rectangle && parameter == .width && updated.drivingWidth != nil { updated.drivingWidth = value }
+        if updated.tool == .rectangle && parameter == .height && updated.drivingHeight != nil { updated.drivingHeight = value }
         commitSketchEntityEdit(at: index,entity: updated)
     }
 
@@ -633,11 +1457,25 @@ private final class WorkspaceModel {
         notice="已创建草图\(mode)。"
     }
 
-    func selectSketchEntity(at point: CGPoint, size: CGSize, scale: CGFloat, center: CGPoint) {
+    func selectSketchEntity(
+        at point: CGPoint,
+        size: CGSize,
+        scale: CGFloat,
+        center: CGPoint,
+        additive: Bool = false,
+        revealedCircleCenters: Set<UUID> = []
+    ) {
         let cursor = CGPoint(x: (point.x - center.x) / scale, y: (center.y - point.y) / scale)
         sketchSelectionPoint = cursor
-        let hit = SketchPicking.hit(cursor, entities: document.entities, tolerance: 10 / scale)
-        selectedEntityID = hit?.entityID
+        if let item = sketchSelectionItem(
+            at: cursor,
+            tolerance: 10 / scale,
+            revealedCircleCenters: revealedCircleCenters
+        ) {
+            applyWorkspaceSelection(item, additive: additive)
+        } else if !additive {
+            clearWorkspaceSelection()
+        }
         selectedTreeItem = selectedEntityID.flatMap { sketchEntityTreeTitle($0) } ?? "草图"
     }
 
@@ -648,6 +1486,7 @@ private final class WorkspaceModel {
         for index in document.entities.indices where document.entities[index].tangentAttachment?.sourceEntityID == selectedEntityID { document.entities[index].tangentAttachment = nil }
         document.entities.removeAll { $0.id == selectedEntityID }
         document.sketchLinks?.removeAll { $0.first.entityID == selectedEntityID || $0.second.entityID == selectedEntityID }
+        document.sketchDimensions?.removeAll { $0.references(selectedEntityID) }
         if document.extrusion?.sourceEntityID == selectedEntityID {
             document.extrusion = nil
             document.hole=nil
@@ -663,6 +1502,7 @@ private final class WorkspaceModel {
             document.cutRevolution = nil
         }
         self.selectedEntityID = nil
+        selectionItems.removeAll { $0.sketchEntityID == selectedEntityID }
         selectedTreeItem = "草图"
     }
 
@@ -769,9 +1609,20 @@ private final class WorkspaceModel {
         if copy.drivingSize != nil {
             copy.drivingSize = Double(hypot(copy.end.x-copy.start.x,copy.end.y-copy.start.y))
         }
+        if copy.drivingWidth != nil { copy.drivingWidth = SketchParameter.width.value(in: copy) }
+        if copy.drivingHeight != nil { copy.drivingHeight = SketchParameter.height.value(in: copy) }
         recordDocumentEdit()
         document.entities.append(copy)
-        selectedEntityID = copy.id
+        if entity.tool == .circle || entity.tool == .arc {
+            let concentric=SketchLink(
+                kind:.concentric,
+                first:SketchPointReference(entityID:entity.id,position:.start),
+                second:SketchPointReference(entityID:copy.id,position:.start)
+            )
+            document.sketchLinks=(document.sketchLinks ?? [])+[concentric]
+        }
+        selectionItems=[.sketchEntity(copy.id)]
+        syncLegacySelectionState()
         selectedTreeItem = sketchEntityTreeTitle(copy.id) ?? "草图"
         notice = "已按 \(String(format: "%.2f", Double(distance))) 偏移实体。"
     }
@@ -883,62 +1734,258 @@ private final class WorkspaceModel {
     }
 
     func startDimensionEdit() {
-        guard canEditDimension, let entity = selectedSketchEntity else { return }
+        guard canEditDimension else { return }
+        isManagingRelations = false
+        isEditingDimension = true
+        sketchTool = .select
+        dimensionSelections.removeAll()
+        dimensionDraft = nil
+        dimensionEditorActive = false
         sketchDimensionAxis = .horizontal
+        dimensionIsAngle = false
+        if let entity=selectedSketchEntity,
+           entity.isInfinite != true,
+           [.line,.circle,.arc,.rectangle,.polygon,.slot,.ellipse].contains(entity.tool),
+           !(entity.relations ?? []).contains(.fixed) {
+            let reference=SketchDimensionReference(entityID:entity.id)
+            dimensionSelections=[reference]
+            selectionItems=[.sketchEntity(entity.id)]
+            syncLegacySelectionState()
+            loadSingleDimensionValue(entity)
+            notice = "已选择\(entity.tool.rawValue)；单击空白处放置尺寸，或继续选择第二个对象。"
+        } else {
+            selectionItems.removeAll()
+            selectedEntityID=nil
+            relationTargetID=nil
+            notice = "智能尺寸：选择直线、圆、圆弧、点或端点；可继续选择第二个对象。"
+        }
+        managerTab = .property
+        commandTab = .sketch
+    }
+
+    private func loadSingleDimensionValue(_ entity:SketchEntity) {
         switch entity.tool {
         case .line:
-            sketchDimensionValue = Double(hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y))
+            sketchDimensionValue=SketchParameter.length.value(in:entity)
+        case .circle:
+            sketchDimensionValue=SketchParameter.radius.value(in:entity)
+        case .arc:
+            sketchDimensionValue=Double(entity.arcRadius)
         case .rectangle:
-            sketchDimensionValue = Double(abs(entity.end.x - entity.start.x))
-        case .circle, .arc:
-            sketchDimensionValue = Double(hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y))
+            sketchDimensionValue=SketchParameter.width.value(in:entity)
         case .ellipse:
-            return
-        case .point:
-            return
-        case .spline, .text:
-            return
+            sketchDimensionValue=SketchParameter.majorRadius.value(in:entity)
         case .slot:
-            sketchDimensionValue = SketchParameter.length.value(in: entity)
+            sketchDimensionValue=SketchParameter.length.value(in:entity)
         case .polygon:
-            sketchDimensionValue = Double(abs(entity.end.x - entity.start.x))
-        case .select:
+            sketchDimensionValue=entity.polygonCircleMode != nil
+                ? SketchParameter.radius.value(in:entity)
+                : SketchParameter.diameter.value(in:entity)/2
+        default:
+            break
+        }
+    }
+
+    private func dimensionPoint(_ reference:SketchDimensionReference)->CGPoint? {
+        guard let position=reference.point,
+              let entity=document.entities.first(where:{$0.id == reference.entityID}) else { return nil }
+        switch entity.tool {
+        case .line:
+            return position == .start ? entity.start : entity.end
+        case .point,.circle:
+            return position == .start ? entity.start : nil
+        default:
+            return nil
+        }
+    }
+
+    private func dimensionLine(_ reference:SketchDimensionReference)->SketchEntity? {
+        guard reference.point == nil,
+              let entity=document.entities.first(where:{$0.id == reference.entityID}),
+              entity.tool == .line, entity.isInfinite != true else { return nil }
+        return entity
+    }
+
+    private func inferredPointDimensionKind(_ first:CGPoint,_ second:CGPoint,placement:CGPoint)->SketchDimensionConstraint.Kind {
+        let dx=second.x-first.x,dy=second.y-first.y
+        if abs(dy) < 1e-8 { return .horizontal }
+        if abs(dx) < 1e-8 { return .vertical }
+        let length=max(hypot(dx,dy),1e-12)
+        let middle=CGPoint(x:(first.x+second.x)/2,y:(first.y+second.y)/2)
+        let ux=dx/length,uy=dy/length
+        let vx=placement.x-middle.x,vy=placement.y-middle.y
+        let scores:[(SketchDimensionConstraint.Kind,CGFloat)]=[
+            (.distance,abs(vx*ux+vy*uy)),
+            (.horizontal,abs(placement.x-middle.x)),
+            (.vertical,abs(placement.y-middle.y))
+        ]
+        return scores.min(by:{$0.1<$1.1})?.0 ?? .distance
+    }
+
+    private func makeDimensionConstraint(
+        first:SketchDimensionReference,
+        second:SketchDimensionReference,
+        placement:CGPoint
+    )->SketchDimensionConstraint? {
+        if let a=dimensionPoint(first),let b=dimensionPoint(second) {
+            let kind=inferredPointDimensionKind(a,b,placement:placement)
+            let value:Double
+            switch kind {
+            case .distance: value=Double(hypot(b.x-a.x,b.y-a.y))
+            case .horizontal: value=Double(abs(b.x-a.x))
+            case .vertical: value=Double(abs(b.y-a.y))
+            }
+            guard value > 1e-8 else { return nil }
+            return SketchDimensionConstraint(first:first,second:second,kind:kind,value:value,labelPosition:placement)
+        }
+        if let point=dimensionPoint(first),let line=dimensionLine(second) {
+            let dx=line.end.x-line.start.x,dy=line.end.y-line.start.y,length=hypot(dx,dy)
+            guard length>1e-8 else { return nil }
+            let value=Double(abs(dx*(point.y-line.start.y)-dy*(point.x-line.start.x))/length)
+            guard value>1e-8 else { return nil }
+            return SketchDimensionConstraint(first:first,second:second,kind:.distance,value:value,labelPosition:placement)
+        }
+        if dimensionLine(first) != nil,dimensionPoint(second) != nil {
+            return makeDimensionConstraint(first:second,second:first,placement:placement).map {
+                SketchDimensionConstraint(first:first,second:second,kind:$0.kind,value:$0.value,labelPosition:placement)
+            }
+        }
+        if let a=dimensionLine(first),let b=dimensionLine(second) {
+            let adx=a.end.x-a.start.x,ady=a.end.y-a.start.y
+            let bdx=b.end.x-b.start.x,bdy=b.end.y-b.start.y
+            let al=hypot(adx,ady),bl=hypot(bdx,bdy)
+            guard al>1e-8,bl>1e-8,abs(adx*bdy-ady*bdx)/(al*bl)<0.015 else { return nil }
+            let value=Double(abs(bdx*(a.start.y-b.start.y)-bdy*(a.start.x-b.start.x))/bl)
+            guard value>1e-8 else { return nil }
+            return SketchDimensionConstraint(first:first,second:second,kind:.distance,value:value,labelPosition:placement)
+        }
+        return nil
+    }
+
+    func updateDimensionPlacement(_ placement:CGPoint) {
+        guard isEditingDimension,!dimensionEditorActive else { return }
+        if dimensionSelections.count == 1,
+           let reference=dimensionSelections.first,
+           reference.point == nil,
+           let line=dimensionLine(reference) {
+            let first=SketchDimensionReference(entityID:line.id,point:.start)
+            let second=SketchDimensionReference(entityID:line.id,point:.end)
+            dimensionDraft=makeDimensionConstraint(first:first,second:second,placement:placement)
+        } else if dimensionSelections.count == 2 {
+            dimensionDraft=makeDimensionConstraint(first:dimensionSelections[0],second:dimensionSelections[1],placement:placement)
+        }
+        if let dimensionDraft { sketchDimensionValue=dimensionDraft.value }
+    }
+
+    func handleDimensionClick(at placement:CGPoint,screenPoint:CGPoint,tolerance:CGFloat) {
+        guard isEditingDimension else { return }
+        if dimensionEditorActive {
+            notice="先确认或取消当前尺寸。"
             return
         }
-        isEditingDimension = true
-        managerTab = .property
-        notice = "编辑所选草图实体的尺寸。"
+        if let item=sketchSelectionItem(at:placement,tolerance:tolerance),
+           let reference=item.dimensionReference {
+            if dimensionSelections.contains(reference) {
+                dimensionSelections.removeAll { $0 == reference }
+            } else if dimensionSelections.count < 2 {
+                if reference.point == nil,
+                   let entity=document.entities.first(where:{$0.id == reference.entityID}),
+                   ![.line,.circle,.arc].contains(entity.tool) {
+                    notice="该对象暂不支持交互式智能尺寸；请使用属性面板参数。"
+                    return
+                }
+                dimensionSelections.append(reference)
+            } else {
+                dimensionSelections=[reference]
+            }
+            selectionItems=dimensionSelections.map { ref in
+                ref.point.map { .sketchPoint(SketchPointReference(entityID:ref.entityID,position:$0)) } ?? .sketchEntity(ref.entityID)
+            }
+            syncLegacySelectionState()
+            isManagingRelations=false
+            dimensionDraft=nil
+            if dimensionSelections.count == 1,
+               let entity=document.entities.first(where:{$0.id == reference.entityID}),
+               reference.point == nil {
+                loadSingleDimensionValue(entity)
+            }
+            updateDimensionPlacement(placement)
+            notice=dimensionSelections.count == 1
+                ? "已选择第一个对象；可选择第二个对象，或在空白处放置尺寸。"
+                : "已选择两个对象；移动鼠标选择尺寸方向，再单击空白处放置。"
+            return
+        }
+
+        updateDimensionPlacement(placement)
+        if let draft=dimensionDraft {
+            sketchDimensionValue=draft.value
+            dimensionEditorPoint=screenPoint
+            dimensionEditorActive=true
+            notice="输入尺寸值，按回车或属性管理器确认。"
+            return
+        }
+        if dimensionSelections.count == 1,
+           let reference=dimensionSelections.first,
+           reference.point == nil,
+           let entity=document.entities.first(where:{$0.id == reference.entityID}),
+           [.circle,.arc,.rectangle,.polygon,.slot,.ellipse].contains(entity.tool) {
+            loadSingleDimensionValue(entity)
+            dimensionEditorPoint=screenPoint
+            dimensionEditorActive=true
+            return
+        }
+        notice=dimensionSelections.isEmpty ? "请先选择要标注的草图对象。" : "该组合需要再选择一个兼容的点或直线。"
     }
 
     func dimensionPreview(for entity: SketchEntity) -> SketchEntity {
-        guard isEditingDimension, entity.id == selectedEntityID,
-              sketchDimensionValue.isFinite, sketchDimensionValue > 0 else { return entity }
+        guard isEditingDimension, dimensionDraft == nil, entity.id == selectedEntityID,
+              sketchDimensionValue.isFinite, sketchDimensionValue > 0 || (dimensionIsAngle && entity.tool == .line) else { return entity }
         var preview = entity
         let value = CGFloat(sketchDimensionValue)
         switch preview.tool {
         case .line:
-            let dx = preview.end.x - preview.start.x
-            let dy = preview.end.y - preview.start.y
-            let length = hypot(dx, dy)
-            guard length > 1e-8 else { return entity }
-            preview.end = CGPoint(x: preview.start.x + dx * value / length, y: preview.start.y + dy * value / length)
-        case .rectangle, .polygon:
-            if sketchDimensionAxis == .horizontal {
-                let direction: CGFloat = preview.end.x >= preview.start.x ? 1 : -1
-                preview.end.x = preview.start.x + direction * value
+            if dimensionIsAngle {
+                // Angular dimension: set line angle in degrees
+                let length = hypot(preview.end.x - preview.start.x, preview.end.y - preview.start.y)
+                guard length > 1e-8 else { return entity }
+                let angle = value * .pi / 180
+                preview.end = CGPoint(x: preview.start.x + length * cos(angle), y: preview.start.y + length * sin(angle))
             } else {
-                let direction: CGFloat = preview.end.y >= preview.start.y ? 1 : -1
-                preview.end.y = preview.start.y + direction * value
+                let dx = preview.end.x - preview.start.x
+                let dy = preview.end.y - preview.start.y
+                let length = hypot(dx, dy)
+                guard length > 1e-8 else { return entity }
+                preview.end = CGPoint(x: preview.start.x + dx * value / length, y: preview.start.y + dy * value / length)
+            }
+        case .rectangle:
+            let parameter: SketchParameter = sketchDimensionAxis == .horizontal ? .width : .height
+            if let changed = parameter.applying(sketchDimensionValue, to: preview) { preview = changed }
+        case .polygon:
+            if preview.polygonCircleMode != nil {
+                // Polygon with circle mode: adjust radius
+                let currentRadius = hypot(preview.end.x - preview.start.x, preview.end.y - preview.start.y)
+                guard currentRadius > 1e-8 else { return entity }
+                let factor = value / currentRadius
+                preview.end = CGPoint(x: preview.start.x + (preview.end.x - preview.start.x) * factor,
+                                     y: preview.start.y + (preview.end.y - preview.start.y) * factor)
+            } else {
+                // Axis-aligned polygon: scale uniformly from center
+                let parameter: SketchParameter = sketchDimensionAxis == .horizontal ? .width : .height
+                if let changed = parameter.applying(sketchDimensionValue * 2, to: preview) { preview = changed }
             }
         case .slot:
-            if let updated = SketchParameter.length.applying(Double(value),to:preview) { preview=updated }
+            if let updated = SketchParameter.length.applying(Double(value), to: preview) { preview = updated }
         case .ellipse:
+            if let updated = SketchParameter.majorRadius.applying(Double(value), to: preview) { preview = updated }
+        case .arc:
+            let currentRadius = preview.arcRadius
+            guard currentRadius > 1e-8 else { return entity }
+            let factor = value / currentRadius
+            preview.end = CGPoint(x: preview.start.x + (preview.end.x - preview.start.x) * factor,
+                                 y: preview.start.y + (preview.end.y - preview.start.y) * factor)
+        case .point, .spline, .text:
             return entity
-        case .point:
-            return entity
-        case .spline, .text:
-            return entity
-        case .circle, .arc:
+        case .circle:
             let dx = preview.end.x - preview.start.x
             let dy = preview.end.y - preview.start.y
             let radius = hypot(dx, dy)
@@ -954,42 +2001,112 @@ private final class WorkspaceModel {
     }
 
     func finishDimensionEdit() {
-        guard isEditingDimension,
-              sketchDimensionValue.isFinite,
-              sketchDimensionValue > 0,
-              let selectedEntityID,
+        guard isEditingDimension,sketchDimensionValue.isFinite else {
+            notice = "尺寸必须是有效数值。"
+            return
+        }
+        if var dimension=dimensionDraft {
+            guard sketchDimensionValue>1e-8 else {
+                notice="尺寸必须大于零。"
+                return
+            }
+            dimension.value=sketchDimensionValue
+            var dimensions=document.sketchDimensions ?? []
+            dimensions.removeAll {
+                $0.kind == dimension.kind &&
+                (($0.first == dimension.first && $0.second == dimension.second) ||
+                 ($0.first == dimension.second && $0.second == dimension.first))
+            }
+            dimensions.append(dimension)
+            guard let solved=SketchRelationSolver.solve(
+                original:document.entities,
+                proposed:document.entities,
+                links:document.sketchLinks ?? [],
+                dimensions:dimensions,
+                drivingID:dimension.second.entityID
+            ) else {
+                notice="该尺寸与现有关系或驱动尺寸冲突。"
+                return
+            }
+            var candidate=document
+            candidate.entities=solved
+            candidate.sketchDimensions=dimensions
+            guard validateSketchRebuild(candidate) else { return }
+            recordDocumentEdit()
+            document=candidate
+            let label=dimension.kind.rawValue
+            isEditingDimension=false
+            dimensionSelections.removeAll()
+            dimensionDraft=nil
+            dimensionEditorActive=false
+            notice="已添加\(label)：\(String(format:"%.3f",sketchDimensionValue))。"
+            return
+        }
+        guard let selectedEntityID,
               let index = document.entities.firstIndex(where: { $0.id == selectedEntityID }) else {
-            notice = "尺寸必须是大于零的有限数值。"
+            notice="请先选择可标注的草图实体。"
             return
         }
         var entity = document.entities[index]
         let value = CGFloat(sketchDimensionValue)
         switch entity.tool {
         case .line:
-            let dx = entity.end.x - entity.start.x
-            let dy = entity.end.y - entity.start.y
-            let currentLength = hypot(dx, dy)
-            guard currentLength > 1e-8 else {
-                notice = "零长度直线无法设置长度。"
-                return
-            }
-            let scale = value / currentLength
-            entity.end = CGPoint(x: entity.start.x + dx * scale, y: entity.start.y + dy * scale)
-        case .rectangle, .polygon:
-            if sketchDimensionAxis == .horizontal {
-                let direction: CGFloat = entity.end.x >= entity.start.x ? 1 : -1
-                entity.end.x = entity.start.x + direction * value
+            if dimensionIsAngle {
+                guard value.isFinite else {
+                    notice = "角度必须是有效数值。"
+                    return
+                }
+                let length = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
+                guard length > 1e-8 else {
+                    notice = "零长度直线无法设置角度。"
+                    return
+                }
+                let angle = value * .pi / 180
+                entity.end = CGPoint(x: entity.start.x + length * cos(angle), y: entity.start.y + length * sin(angle))
             } else {
-                let direction: CGFloat = entity.end.y >= entity.start.y ? 1 : -1
-                entity.end.y = entity.start.y + direction * value
+                guard value > 0 else {
+                    notice = "长度必须大于零。"
+                    return
+                }
+                let dx = entity.end.x - entity.start.x
+                let dy = entity.end.y - entity.start.y
+                let currentLength = hypot(dx, dy)
+                guard currentLength > 1e-8 else {
+                    notice = "零长度直线无法设置长度。"
+                    return
+                }
+                let scale = value / currentLength
+                entity.end = CGPoint(x: entity.start.x + dx * scale, y: entity.start.y + dy * scale)
             }
-        case .slot, .ellipse:
-            return
-        case .point:
-            return
-        case .spline, .text:
-            return
-        case .circle, .arc:
+        case .rectangle:
+            let parameter: SketchParameter = sketchDimensionAxis == .horizontal ? .width : .height
+            guard let changed = parameter.applying(sketchDimensionValue, to: entity) else { return }
+            entity = changed
+        case .polygon:
+            if entity.polygonCircleMode != nil {
+                let currentRadius = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
+                guard currentRadius > 1e-8 else { return }
+                let factor = value / currentRadius
+                entity.end = CGPoint(x: entity.start.x + (entity.end.x - entity.start.x) * factor,
+                                    y: entity.start.y + (entity.end.y - entity.start.y) * factor)
+            } else {
+                let parameter: SketchParameter = sketchDimensionAxis == .horizontal ? .width : .height
+                guard let changed = parameter.applying(sketchDimensionValue * 2, to: entity) else { return }
+                entity = changed
+            }
+        case .slot:
+            guard let updated = SketchParameter.length.applying(Double(value), to: entity) else { return }
+            entity = updated
+        case .ellipse:
+            guard let updated = SketchParameter.majorRadius.applying(Double(value), to: entity) else { return }
+            entity = updated
+        case .arc:
+            let currentRadius = entity.arcRadius
+            guard currentRadius > 1e-8 else { return }
+            let factor = value / currentRadius
+            entity.end = CGPoint(x: entity.start.x + (entity.end.x - entity.start.x) * factor,
+                                y: entity.start.y + (entity.end.y - entity.start.y) * factor)
+        case .circle:
             let dx = entity.end.x - entity.start.x
             let dy = entity.end.y - entity.start.y
             let currentRadius = hypot(dx, dy)
@@ -999,18 +2116,33 @@ private final class WorkspaceModel {
             } else {
                 entity.end = CGPoint(x: entity.start.x + value, y: entity.start.y)
             }
+        case .point, .spline, .text:
+            return
         case .select:
             return
         }
-        if entity.tool == .line || entity.tool == .circle { entity.drivingSize = sketchDimensionValue }
+        // Set driving dimensions for applicable entity types (not for angle dimensions)
+        if !dimensionIsAngle && (entity.tool == .line || entity.tool == .circle || entity.tool == .arc) {
+            entity.drivingSize = sketchDimensionValue
+        }
+        if entity.tool == .rectangle {
+            if sketchDimensionAxis == .horizontal { entity.drivingWidth = sketchDimensionValue }
+            else { entity.drivingHeight = sketchDimensionValue }
+        }
         guard commitSketchEntityEdit(at: index,entity: entity) else { return }
         isEditingDimension = false
-        notice = "已更新草图尺寸：\(String(format: "%.3f", sketchDimensionValue))。"
+        dimensionSelections.removeAll()
+        dimensionDraft=nil
+        dimensionEditorActive=false
+        notice = dimensionIsAngle ? "已更新直线角度：\(String(format: "%.3f", sketchDimensionValue))°。" : "已更新草图尺寸：\(String(format: "%.3f", sketchDimensionValue))。"
     }
 
     func cancelDimensionEdit() {
         guard isEditingDimension else { return }
         isEditingDimension = false
+        dimensionSelections.removeAll()
+        dimensionDraft=nil
+        dimensionEditorActive=false
         managerTab = .property
         commandTab = .sketch
     }
@@ -1062,9 +2194,20 @@ private final class WorkspaceModel {
 
     func activateSketch(_ id: UUID) { selectNormalSketch(id) }
 
-    func selectNormalSketch(_ id:UUID,entityID:UUID?=nil) {
+    func selectNormalSketch(_ id:UUID,entityID:UUID?=nil,additive:Bool=false) {
+        if additive, let selectedNormalSketchID, selectedNormalSketchID != id {
+            // Relations are sketch-local; do not keep stale sketch picks after
+            // activating a different sketch.
+            selectionItems.removeAll { $0.sketchEntityID != nil }
+        }
         document.activateSketch(id)
-        selectedNormalSketchID=id; selectedEntityID=entityID; selectedSolidFace=nil; selectedSolidFaceID=nil
+        selectedNormalSketchID=id
+        if let entityID {
+            applyWorkspaceSelection(.sketchEntity(entityID),additive:additive)
+        } else if !additive {
+            clearWorkspaceSelection()
+        }
+        if !additive { selectedSolidFace=nil; selectedSolidFaceID=nil }
         selectedTreeItem="草图"
         if isEditingExtrusion { extrusionSourceID=extrudableSketchEntity?.id }
         if isEditingRevolution { revolutionSourceID=extrudableSketchEntity?.id; if let source=extrudableSketchEntity { revolutionAxis=defaultRevolutionAxis(for:source) } }
@@ -1089,16 +2232,43 @@ private final class WorkspaceModel {
     }
 
     func setSketchVisible(_ id:UUID,_ visible:Bool) {
+        let entityIDs=Set(document.sketches.first(where:{$0.id == id})?.entities.map(\.id) ?? [])
         recordDocumentEdit(); document.setSketchVisible(id,visible)
-        if !visible && selectedNormalSketchID == id { selectedNormalSketchID=nil; selectedEntityID=nil }
+        if !visible {
+            selectionItems.removeAll { item in
+                item.sketchEntityID.map(entityIDs.contains) == true
+            }
+            syncLegacySelectionState()
+            if selectedNormalSketchID == id { selectedNormalSketchID=nil }
+        }
     }
     func setBodyVisible(_ visible:Bool) {
         recordDocumentEdit(); document.setBodyVisible(visible)
-        if !visible { selectedSolidFace=nil; selectedSolidFaceID=nil }
+        if !visible {
+            selectionItems.removeAll { item in
+                switch item {
+                case .solidFace,.solidEdge,.solidVertex: return true
+                default: return false
+                }
+            }
+            syncLegacySelectionState()
+            selectedSolidFace=nil
+        }
+    }
+
+    /// Clear only normal-view selection.  This deliberately does not cancel a
+    /// feature or sketch session: an empty click in the viewport must not throw
+    /// away parameters the user is currently editing.
+    func clearNormalSelection() {
+        guard !isChoosingPlane, !isEditingSketch, !isEditingFeatureCommand else { return }
+        selectedNormalSketchID=nil
+        clearWorkspaceSelection()
+        selectedTreeItem=document.extrusion != nil || document.revolution != nil ? "零件1" : "原点"
     }
 
     private func beginProfileSelection(_ kind:Int) {
         prepareFeatureSession()
+        isPickingRevolutionAxis=false
         isEditingSketch=false; isChoosingPlane=false
         isEditingExtrusion=kind == 0; isEditingRevolution=kind == 1
         isEditingCutExtrusion=kind == 2; isEditingCutRevolution=kind == 3
@@ -1114,10 +2284,32 @@ private final class WorkspaceModel {
         isEditingSketch = true
         managerTab = .property
         commandTab = .sketch
-        selectedEntityID = entityID
+        if let entityID {
+            selectionItems=[.sketchEntity(entityID)]
+            syncLegacySelectionState()
+        } else if !selectedSketchItems.isEmpty {
+            syncLegacySelectionState()
+        } else {
+            selectedEntityID=nil
+        }
         selectedTreeItem = entityID.flatMap { sketchEntityTreeTitle($0) } ?? "草图"
         if let support = document.sketchSupport { camera.align(to:support) }
         else if let plane = document.sketchPlane { camera.align(to: plane) }
+    }
+
+    func manageRelations() {
+        if isEditingFeatureCommand { cancelCurrentTool() }
+        guard let sketchID = selectedNormalSketchID ?? document.activeSketchID ?? document.sketches.last?.id else {
+            notice = "请先创建或选择草图。"
+            return
+        }
+        if document.activeSketchID != sketchID { document.activateSketch(sketchID) }
+        if !isEditingSketch { enterSketchEditing() }
+        sketchTool = .select
+        isEditingDimension = false
+        isManagingRelations = true
+        managerTab = .property
+        commandTab = .sketch
     }
 
     func selectReferencePlaneFromTree(_ plane: ReferencePlane) {
@@ -1171,7 +2363,9 @@ private final class WorkspaceModel {
         document = previous
         pendingSketchBeforeCreation=nil
         if isEditingSketch { if document.sketchPlane != nil { enterSketchEditing() } else { cancelCurrentTool() } }
-        selectedEntityID = nil; selectedNormalSketchID=nil; selectedSolidFace=nil; selectedSolidFaceID=nil
+        selectedNormalSketchID=nil
+        clearWorkspaceSelection()
+        dimensionSelections.removeAll(); dimensionDraft=nil; dimensionEditorActive=false
     }
 
     func redo() {
@@ -1180,7 +2374,9 @@ private final class WorkspaceModel {
         document = next
         pendingSketchBeforeCreation=nil
         if isEditingSketch { enterSketchEditing() }
-        selectedEntityID = nil; selectedNormalSketchID=nil; selectedSolidFace=nil; selectedSolidFaceID=nil
+        selectedNormalSketchID=nil
+        clearWorkspaceSelection()
+        dimensionSelections.removeAll(); dimensionDraft=nil; dimensionEditorActive=false
     }
 
     func startExtrusion(editingExisting: Bool = false) {
@@ -1240,6 +2436,7 @@ private final class WorkspaceModel {
         isEditingDimension = false
         isEditingExtrusion = false
         isEditingRevolution = true
+        isPickingRevolutionAxis = false
         managerTab = .property
         commandTab = .features
     }
@@ -1478,10 +2675,13 @@ private final class WorkspaceModel {
         cornerFirstEntityID=nil
         isCreatingHole = false
         isEditingDimension = false
+        isManagingRelations = false
         isChoosingPlane = false
         isEditingSketch = false
         sketchTool = .select
-        selectedNormalSketchID=nil; selectedEntityID=nil; selectedSolidFace=nil; selectedSolidFaceID=nil
+        selectedNormalSketchID=nil
+        clearWorkspaceSelection()
+        dimensionSelections.removeAll(); dimensionDraft=nil; dimensionEditorActive=false
         managerTab = .featureTree
         commandTab = .features
         camera.reset()
@@ -1532,7 +2732,7 @@ private final class WorkspaceModel {
 
     private func writeDocument(to url: URL) {
         do {
-            document.formatVersion = 4
+            document.formatVersion = 5
             document.name = url.deletingPathExtension().deletingPathExtension().lastPathComponent
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1549,9 +2749,15 @@ private final class WorkspaceModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let loaded = try JSONDecoder().decode(CADDocument.self, from: Data(contentsOf: url))
-            guard (1...4).contains(loaded.formatVersion) else { throw DocumentError.unsupportedVersion }
+            guard (1...5).contains(loaded.formatVersion) else { throw DocumentError.unsupportedVersion }
             for sketch in loaded.sketches {
-            guard let solved = SketchRelationSolver.solve(original: sketch.entities,proposed: sketch.entities,links: sketch.links ?? [],drivingID: nil),
+            guard let solved = SketchRelationSolver.solve(
+                original:sketch.entities,
+                proposed:sketch.entities,
+                links:sketch.links ?? [],
+                dimensions:sketch.dimensions ?? [],
+                drivingID:nil
+            ),
                   zip(solved,sketch.entities).allSatisfy({ hypot($0.start.x-$1.start.x,$0.start.y-$1.start.y) < 1e-8 && hypot($0.end.x-$1.end.x,$0.end.y-$1.end.y) < 1e-8 && ($0.tool != .arc || abs($0.arcSweep-$1.arcSweep) < 1e-8) }) else {
                 throw GeometryServiceError.invalidProfile
             }
@@ -1615,6 +2821,7 @@ private final class WorkspaceModel {
 
     func cancelCurrentTool() {
         isEditingHoleWizard=false; holeDraft=nil
+        isPickingRevolutionAxis=false
         if let previous=pendingSketchBeforeCreation {
             document=previous
             if undoStack.count > pendingSketchUndoCount { undoStack.removeSubrange(pendingSketchUndoCount...) }
@@ -1625,6 +2832,7 @@ private final class WorkspaceModel {
         cornerFirstEntityID=nil
         isCreatingHole = false
         isEditingDimension = false
+        isManagingRelations = false
         isChoosingPlane = false
         isEditingSketch = false
         isEditingExtrusion = false
@@ -1816,6 +3024,12 @@ private struct CommandRibbon: View {
                             RibbonGroup(title: "草图") {
                                 RibbonTool("创建草图", icon: "pencil.and.outline", prominent: true, disabled: model.isChoosingPlane || model.isEditingSketch) { model.startSketch() }
                             }
+                            RibbonGroup(title: "关系") {
+                                RibbonTool("智能尺寸", icon: "ruler", disabled: !model.canEditDimension) {
+                                    model.startDimensionEdit()
+                                }
+                                RibbonTool("管理关系", icon: "link", disabled: model.document.sketches.isEmpty) { model.manageRelations() }
+                            }
                             RibbonGroup(title: "模式") {
                                 RibbonTool(model.isMotionStudy ? "关闭运动研究" : "运动研究", icon: "timeline.selection") {
                                     model.isMotionStudy.toggle()
@@ -1851,7 +3065,7 @@ private struct CommandRibbon: View {
                                 RibbonTool("智能尺寸", icon: "ruler", disabled: !model.canEditDimension) {
                                     model.startDimensionEdit()
                                 }
-                                RibbonTool("添加关系", icon: "link", disabled: true)
+                                RibbonTool("管理关系", icon: "link", prominent: model.isManagingRelations, disabled: !model.isEditingSketch) { model.manageRelations() }
                             }
                             RibbonGroup(title: "修改") {
                                 RibbonTool("圆角", icon: "point.3.connected.trianglepath.dotted", prominent: model.sketchCornerMode == "圆角", disabled: !model.isEditingSketch) {
@@ -2087,6 +3301,7 @@ private struct ManagerSidebar: View {
     @Bindable var model: WorkspaceModel
 
     var body: some View {
+        HStack(spacing: 0) {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 ForEach(ManagerTab.allCases) { tab in
@@ -2103,8 +3318,8 @@ private struct ManagerSidebar: View {
                     .buttonStyle(.plain)
                     .help(tab.rawValue)
                 }
-                Button {} label: {
-                    Image(systemName: "chevron.right")
+                Button { model.isAuxiliaryFeatureTreeExpanded.toggle() } label: {
+                    Image(systemName: model.isAuxiliaryFeatureTreeExpanded ? "sidebar.right" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.7))
                         .frame(width: 20)
@@ -2114,7 +3329,7 @@ private struct ManagerSidebar: View {
 
             if model.managerTab == .featureTree {
                 FeatureTree(model: model)
-            } else if model.managerTab == .property && (model.isChoosingPlane || model.isEditingSketch || model.isEditingExtrusion || model.isEditingRevolution || model.isEditingCutExtrusion || model.isEditingCutRevolution || model.isEditingLinearPattern || model.isEditingDimension) {
+            } else if model.managerTab == .property && (model.isChoosingPlane || model.isEditingSketch || model.isEditingExtrusion || model.isEditingRevolution || model.isEditingCutExtrusion || model.isEditingCutRevolution || model.isEditingLinearPattern || model.isEditingDimension || model.isManagingRelations || model.isEditingHoleWizard) {
                 PropertyManager(model: model)
             } else {
                 ManagerPlaceholder(tab: model.managerTab)
@@ -2124,6 +3339,13 @@ private struct ManagerSidebar: View {
         .clipped()
         .background(Color(red: 0.97, green: 0.975, blue: 0.985))
         .overlay(alignment: .trailing) { Rectangle().fill(Color.black.opacity(0.28)).frame(width: 1) }
+        if model.managerTab == .property && model.isAuxiliaryFeatureTreeExpanded {
+            FeatureTree(model: model)
+                .frame(width: 210)
+                .background(Color(red: 0.97, green: 0.975, blue: 0.985))
+                .overlay(alignment: .trailing) { Rectangle().fill(Color.black.opacity(0.28)).frame(width: 1) }
+        }
+        }
     }
 }
 
@@ -2218,6 +3440,17 @@ private struct FeatureTree: View {
                 TextField("筛选特征树", text: $filter)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
+                Spacer()
+                Button {
+                    model.manageRelations()
+                } label: {
+                    Image(systemName: "link")
+                        .font(.system(size: 11))
+                        .foregroundStyle(model.isManagingRelations ? CADTheme.accent : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("管理关系")
+                .disabled(model.document.sketches.isEmpty)
             }
             .padding(.horizontal, 7).frame(height: 27)
             .background(Color.white.opacity(0.62))
@@ -2301,6 +3534,200 @@ private struct FeatureSection<Content:View>: View {
     }
 }
 
+private struct RelationManagementPanel: View {
+    @Bindable var model: WorkspaceModel
+
+    private var selected: SketchEntity? { model.selectedSketchEntity }
+    private var target: SketchEntity? { model.document.entities.first { $0.id == model.relationTargetID } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            FeatureSection(title: "所选实体") {
+                VStack(alignment: .leading, spacing: 6) {
+                    if model.selectionItems.count > 1 {
+                        Text("已多选 \(model.selectionItems.count) 项；前两个草图对象用于二元关系。")
+                            .font(.system(size:10,weight:.medium))
+                            .foregroundStyle(CADTheme.accent)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                    Picker("实体", selection: $model.selectedEntityID) {
+                        Text("请选择实体").tag(nil as UUID?)
+                        ForEach(Array(model.document.entities.enumerated()), id: \.element.id) { index, entity in
+                            Text("\(entity.tool.rawValue)\(index + 1)").tag(Optional(entity.id))
+                        }
+                    }.labelsHidden().font(.system(size: 10))
+                    Text("也可在视口中单击草图实体。")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+            FeatureSection(title: "已有关系") {
+                VStack(alignment: .leading, spacing: 6) {
+                    let pairMode=model.selectedSketchItems.count >= 2
+                    let links = pairMode ? model.selectedPairLinks : (model.document.sketchLinks ?? []).filter {
+                        selected == nil || $0.first.entityID == selected?.id || $0.second.entityID == selected?.id
+                    }
+                    if selected == nil && links.isEmpty { Text("当前草图没有关系。") }
+                    ForEach(model.document.entities.filter { selected == nil || $0.id == selected?.id }) { entity in
+                        ForEach(entity.relations ?? []) { relation in
+                            HStack {
+                                Text("\(entity.tool.rawValue) · \(relation.rawValue)")
+                                Spacer()
+                                Button {
+                                    model.selectedEntityID = entity.id
+                                    model.setSketchRelation(relation, enabled: false)
+                                } label: { Image(systemName: "xmark") }
+                                    .buttonStyle(.plain).help("删除关系")
+                            }
+                        }
+                        if let size = entity.drivingSize {
+                            HStack {
+                                Text("\(entity.tool == .circle ? "半径" : "长度") = \(size, specifier: "%.4f")")
+                                Spacer()
+                                Button {
+                                    model.selectedEntityID = entity.id
+                                    model.setDrivingSize(false)
+                                } label: { Image(systemName: "xmark") }
+                                    .buttonStyle(.plain).help("删除驱动尺寸")
+                            }
+                        }
+                        ForEach(SketchDimensionAxis.allCases) { axis in
+                            let dimension = axis == .horizontal ? entity.drivingWidth : entity.drivingHeight
+                            if let dimension {
+                                HStack {
+                                    Text("\(entity.tool.rawValue) · \(axis == .horizontal ? "宽度" : "高度") = \(dimension, specifier: "%.4f")")
+                                    Spacer()
+                                    Button { model.removeRectangleDrivingDimension(axis, entityID: entity.id) } label: { Image(systemName: "xmark") }
+                                        .buttonStyle(.plain).help("删除驱动尺寸")
+                                }
+                            }
+                        }
+                    }
+                    ForEach(links) { link in
+                        HStack {
+                            Text(
+                                link.kind == .pointOnLine || link.kind == .pointOnCircle
+                                    ? "重合"
+                                    : link.kind.rawValue
+                            ).lineLimit(1)
+                            Spacer()
+                            Button { model.deleteSketchLink(link.id) } label: { Image(systemName: "xmark") }
+                                .buttonStyle(.plain).help("删除关系")
+                        }
+                    }
+                    if pairMode {
+                        ForEach(model.selectedPairGeometricRelations,id:\.self) { relation in
+                            Text(relation)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach((model.document.sketchDimensions ?? []).filter {
+                        selected == nil || $0.references(selected!.id)
+                    }) { dimension in
+                        HStack {
+                            Text("\(dimension.kind.rawValue) = \(dimension.value, specifier: "%.4f")")
+                                .lineLimit(1)
+                            Spacer()
+                            Button { model.deleteSketchDimension(dimension.id) } label: { Image(systemName:"xmark") }
+                                .buttonStyle(.plain).help("删除驱动尺寸")
+                        }
+                    }
+                }
+                .font(.system(size: 10))
+                .frame(maxWidth: .infinity, minHeight: 65, alignment: .topLeading)
+            }
+            FeatureSection(title: "添加关系") {
+                VStack(alignment: .leading, spacing: 7) {
+                    if model.selectedSketchItems.count >= 2 {
+                        let options=model.availableSelectedPairRelations.filter {
+                            !model.selectedPairHasLink($0.link)
+                        }
+                        if options.contains(where:{$0.kind == .symmetry}) {
+                            Picker("对称轴",selection:$model.relationAxisEntityID) {
+                                Text("请选择对称轴").tag(nil as UUID?)
+                                ForEach(
+                                    Array(model.document.entities.enumerated()).filter { candidate in
+                                        candidate.element.tool == .line &&
+                                        !model.selectedSketchItems.contains(where:{
+                                            $0.sketchEntityID == candidate.element.id
+                                        })
+                                    },
+                                    id:\.element.id
+                                ) { index,entity in
+                                    Text("直线\(index+1)").tag(Optional(entity.id))
+                                }
+                            }
+                            .labelsHidden().font(.system(size:10))
+                        }
+                        if options.isEmpty {
+                            Text("当前选择没有可添加的关系。")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(options) { option in
+                                Button(option.label) {
+                                    if option.kind == .symmetry && model.relationAxisEntityID == nil {
+                                        model.notice="请先选择对称轴（一条直线）。"
+                                    } else {
+                                        model.addSketchLink(option.kind)
+                                    }
+                                }
+                                .disabled(option.kind == .symmetry && model.relationAxisEntityID == nil)
+                            }
+                        }
+                    } else if let selected {
+                        ForEach(SketchRelationKind.allCases) { relation in
+                            if relation == .fixed || selected.tool == .line || selected.tool == .circle || selected.tool == .point || selected.tool == .arc {
+                                Button(relation.rawValue) { model.setSketchRelation(relation, enabled: true) }
+                                    .disabled((selected.relations ?? []).contains(relation))
+                            }
+                        }
+                        if selected.tool == .line || selected.tool == .circle || selected.tool == .point || selected.polygonCircleMode != nil {
+                            Picker("本实体点", selection: $model.relationFirstPoint) {
+                                Text(selected.tool == .line ? "起点" : "圆心／点").tag(SketchPointReference.Position.start)
+                                if selected.tool == .line { Text("终点").tag(SketchPointReference.Position.end) }
+                            }
+                            Picker("关联实体", selection: $model.relationTargetID) {
+                                Text("请选择关联实体").tag(nil as UUID?)
+                                ForEach(Array(model.document.entities.enumerated()).filter { $0.element.id != selected.id && [.line, .circle, .point].contains($0.element.tool) }, id: \.element.id) { index, entity in
+                                    Text("\(entity.tool.rawValue)\(index + 1)").tag(Optional(entity.id))
+                                }
+                            }
+                            if let target {
+                                Picker("关联点", selection: $model.relationSecondPoint) {
+                                    Text(target.tool == .line ? "起点" : "圆心／点").tag(SketchPointReference.Position.start)
+                                    if target.tool == .line { Text("终点").tag(SketchPointReference.Position.end) }
+                                }
+                                // Symmetry axis picker
+                                if SketchNonlinearSolver.supports(.symmetry, first: selected, second: target) {
+                                    Picker("对称轴", selection: $model.relationAxisEntityID) {
+                                        Text("请选择对称轴").tag(nil as UUID?)
+                                        ForEach(Array(model.document.entities.enumerated()).filter { $0.element.tool == .line && $0.element.id != selected.id && $0.element.id != target.id }, id: \.element.id) { index, entity in
+                                            Text("直线\(index + 1)").tag(Optional(entity.id))
+                                        }
+                                    }
+                                    .labelsHidden().font(.system(size: 10))
+                                }
+                                ForEach(SketchLink.Kind.allCases.filter { SketchNonlinearSolver.supports($0, first: selected, second: target) }) { kind in
+                                    Button(kind.rawValue) {
+                                        if kind == .symmetry && model.relationAxisEntityID == nil {
+                                            model.notice = "请先选择对称轴（一条直线）。"
+                                        } else {
+                                            model.addSketchLink(kind)
+                                        }
+                                    }
+                                    .disabled(kind == .symmetry && model.relationAxisEntityID == nil)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("先选择一个草图实体，再添加关系。")
+                            .foregroundStyle(.secondary)
+                    }
+                }.font(.system(size: 10)).buttonStyle(.plain)
+            }
+        }
+    }
+}
+
 private struct FeatureNumberRow:View {
     let title:String
     @Binding var value:Double
@@ -2373,7 +3800,7 @@ private struct ExtrusionFeaturePanel:View {
             FeatureSection(title:"所选轮廓") {
                 Picker("轮廓",selection:source) {
                     Text("未选择").tag(Optional<UUID>.none)
-                    ForEach(model.document.entities.filter { $0.isConstruction != true && $0.rectangleCorners == nil && [.rectangle,.circle,.polygon].contains($0.tool) && (!isCut || $0.id != model.document.extrusion?.sourceEntityID) }) { entity in
+                    ForEach(model.document.entities.filter { $0.isConstruction != true && $0.rectangleCorners == nil && [.rectangle,.circle,.polygon,.slot].contains($0.tool) && (!isCut || $0.id != model.document.extrusion?.sourceEntityID) }) { entity in
                         Text(model.sketchEntityTreeTitle(entity.id) ?? entity.tool.rawValue).tag(Optional(entity.id))
                     }
                 }.labelsHidden().font(.system(size:10))
@@ -2394,9 +3821,17 @@ private struct RevolutionFeaturePanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
             FeatureSection(title:"旋转轴") {
-                Picker("旋转轴",selection:axis) {
-                    ForEach(RevolutionAxis.allCases) { Text($0.rawValue).tag($0) }
-                }.labelsHidden()
+                VStack(alignment:.leading,spacing:6) {
+                    Picker("旋转轴",selection:axis) {
+                        ForEach(RevolutionAxis.allCases) { Text($0.rawValue).tag($0) }
+                    }.labelsHidden()
+                    Button(model.isPickingRevolutionAxis ? "点击视口中的旋转轴…" : "在视口选择旋转轴") {
+                        model.isPickingRevolutionAxis=true
+                        model.notice="点击视口中橙色的水平或竖直草图轴。"
+                    }.font(.system(size:10))
+                    Text("当前支持通过草图原点的水平或竖直轴。")
+                        .font(.system(size:9)).foregroundStyle(.secondary)
+                }
             }
             FeatureSection(title:"方向 1") {
                 VStack(alignment:.leading,spacing:7) {
@@ -2517,7 +3952,7 @@ private struct HolePositionCanvas:View {
                     model.camera.beginOrbit(at:point,in:size,mesh:model.extrusionMesh)
                 },onOrbitDragged:{ delta,shift in
                     if shift { model.camera.pan(by:delta) } else { model.camera.orbit(by:delta) }
-                },onOrbitEnded:{ model.camera.endOrbit() }) { _,point,size,_ in
+                },onOrbitEnded:{ model.camera.endOrbit() }) { _,point,size,_,_ in
                     model.placeHole(at:point,in:size)
                 }
             }
@@ -2632,6 +4067,7 @@ private struct PropertyManager: View {
         if model.isEditingCutRevolution { return "旋转切除" }
         if model.isEditingLinearPattern { return "线性阵列" }
         if model.isEditingDimension { return "智能尺寸" }
+        if model.isManagingRelations { return "管理关系" }
         if model.isChoosingPlane { return "创建草图" }
         return model.sketchTool == .select ? (model.selectedSketchEntity.map { "\($0.tool.rawValue)属性" } ?? "编辑草图") : "\(model.sketchTool.rawValue)属性"
     }
@@ -2656,15 +4092,17 @@ private struct PropertyManager: View {
                     else if model.isEditingCutRevolution { model.finishCutRevolution() }
                     else if model.isEditingLinearPattern { model.finishLinearPattern() }
                     else if model.isEditingDimension { model.finishDimensionEdit() }
+                    else if model.isManagingRelations { model.isManagingRelations = false }
                     else if model.sketchTool != .select { model.sketchTool = .select }
                     else { model.finishSketch() }
                 } label: {
                     Image(systemName: "checkmark").foregroundStyle(.green)
                 }.help("完成")
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!model.featureParametersValid || model.isChoosingPlane || (model.isEditingDimension && (!model.sketchDimensionValue.isFinite || model.sketchDimensionValue <= 0)) || (model.isEditingLinearPattern && !model.canFinishLinearPattern))
+                    .disabled(!model.featureParametersValid || model.isChoosingPlane || (model.isEditingDimension && (!model.sketchDimensionValue.isFinite || (!model.dimensionIsAngle && model.sketchDimensionValue <= 0))) || (model.isEditingLinearPattern && !model.canFinishLinearPattern))
                 Button {
                     if model.isEditingDimension { model.cancelDimensionEdit() }
+                    else if model.isManagingRelations { model.isManagingRelations = false }
                     else if model.isEditingSketch && model.sketchTool != .select { model.sketchTool = .select }
                     else { model.cancelCurrentTool() }
                 } label: {
@@ -2750,29 +4188,119 @@ private struct PropertyManager: View {
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 .padding(9)
+            } else if model.isManagingRelations {
+                RelationManagementPanel(model: model)
             } else if model.isEditingDimension {
                 VStack(alignment: .leading, spacing: 10) {
-                    Label("草图尺寸", systemImage: "ruler")
+                    Label("智能尺寸", systemImage: "ruler")
                         .font(.system(size: 11, weight: .medium)).foregroundStyle(CADTheme.accent)
-                    if let entity = model.document.entities.first(where: { $0.id == model.selectedEntityID }) {
+                    if let draft=model.dimensionDraft {
+                        Text("两对象尺寸：\(draft.kind.rawValue)")
+                            .font(.system(size:10,weight:.medium))
+                        Text("尺寸方向由鼠标放置位置自动判断；点—线和两条平行线使用最短直线距离。")
+                            .font(.system(size:10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
+                        HStack {
+                            Text("尺寸").font(.system(size:10))
+                            Spacer()
+                            TextField("尺寸",value:$model.sketchDimensionValue,format:.number.precision(.fractionLength(3)))
+                                .textFieldStyle(.roundedBorder).frame(width:92)
+                                .onSubmit { model.finishDimensionEdit() }
+                        }
+                        HStack {
+                            Button("确认") { model.finishDimensionEdit() }
+                                .disabled(!model.sketchDimensionValue.isFinite || model.sketchDimensionValue <= 0)
+                            Button("取消") { model.cancelDimensionEdit() }
+                        }
+                        .font(.system(size:10))
+                    } else if model.dimensionSelections.contains(where:{$0.point != nil}) || model.dimensionSelections.count >= 2 {
+                        Text("已选择 \(model.dimensionSelections.count) 个尺寸对象。")
+                            .font(.system(size:10,weight:.medium))
+                        Text("移动鼠标确定直线／水平／竖直尺寸方向，再单击空白处打开数值输入框。")
+                            .font(.system(size:10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
+                    } else if let entity = model.document.entities.first(where: { $0.id == model.selectedEntityID }) {
                         Text("实体：\(entity.tool.rawValue)")
                             .font(.system(size: 10)).foregroundStyle(.secondary)
-                        if entity.tool == .rectangle || entity.tool == .polygon {
+                        if entity.tool == .line {
+                            Picker("尺寸类型", selection: $model.dimensionIsAngle) {
+                                Text("长度").tag(false)
+                                Text("角度").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: model.dimensionIsAngle) {
+                                if model.dimensionIsAngle {
+                                    model.sketchDimensionValue = SketchParameter.angle.value(in: entity)
+                                } else {
+                                    model.sketchDimensionValue = SketchParameter.length.value(in: entity)
+                                }
+                            }
+                        }
+                        if entity.tool == .rectangle || (entity.tool == .polygon && entity.polygonCircleMode == nil) {
                             Picker("尺寸方向", selection: $model.sketchDimensionAxis) {
                                 ForEach(SketchDimensionAxis.allCases) { axis in Text(axis.rawValue).tag(axis) }
                             }
                             .pickerStyle(.segmented)
+                            .onChange(of: model.sketchDimensionAxis) {
+                                if entity.tool == .rectangle {
+                                    model.sketchDimensionValue = (model.sketchDimensionAxis == .horizontal ? SketchParameter.width : .height).value(in: entity)
+                                } else {
+                                    model.sketchDimensionValue = (model.sketchDimensionAxis == .horizontal ? SketchParameter.width : .height).value(in: entity) / 2
+                                }
+                            }
+                        }
+                        if entity.tool == .ellipse {
+                            Picker("尺寸类型", selection: $model.sketchDimensionAxis) {
+                                Text("主轴半径").tag(SketchDimensionAxis.horizontal)
+                                Text("次轴半径").tag(SketchDimensionAxis.vertical)
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: model.sketchDimensionAxis) {
+                                model.sketchDimensionValue = (model.sketchDimensionAxis == .horizontal ? SketchParameter.majorRadius : SketchParameter.minorRadius).value(in: entity)
+                            }
                         }
                         HStack {
-                            Text(entity.tool == .circle ? "半径" : (entity.tool == .line ? "长度" : "尺寸"))
+                            let label: String = {
+                                switch entity.tool {
+                                case .circle: return "半径"
+                                case .arc: return "半径"
+                                case .line: return model.dimensionIsAngle ? "角度（°）" : "长度"
+                                case .ellipse: return model.sketchDimensionAxis == .horizontal ? "主轴半径" : "次轴半径"
+                                case .slot: return "总长度"
+                                case .polygon: return entity.polygonCircleMode != nil ? "半径" : (model.sketchDimensionAxis == .horizontal ? "半宽" : "半高")
+                                case .rectangle: return model.sketchDimensionAxis == .horizontal ? "宽度" : "高度"
+                                default: return "尺寸"
+                                }
+                            }()
+                            Text(label)
                                 .font(.system(size: 10))
                             Spacer()
-                            TextField("尺寸", value: $model.sketchDimensionValue, format: .number.precision(.fractionLength(2)))
+                            TextField("尺寸", value: $model.sketchDimensionValue, format: .number.precision(.fractionLength(3)))
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 92)
                         }
                         Text("尺寸单位与草图坐标一致。")
                             .font(.system(size: 10)).foregroundStyle(.secondary)
+                        if entity.tool == .rectangle || entity.tool == .polygon {
+                            Text("矩形/多边形宽高作为驱动尺寸保存，拖动时保持已设置的尺寸。")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        if entity.tool == .line && !model.dimensionIsAngle {
+                            Text("长度驱动尺寸在拖动时保持固定长度。")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        if entity.tool == .line && model.dimensionIsAngle {
+                            Text("角度尺寸修改直线方向，长度保持不变。")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        if entity.tool == .circle || entity.tool == .arc {
+                            Text("半径驱动尺寸在拖动时保持固定半径。")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("在视口中点击直线、圆、圆弧、点或直线端点。可选择第二个对象建立对象间尺寸。")
+                            .font(.system(size:10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
                     }
                 }
                 .padding(9)
@@ -2937,9 +4465,23 @@ private struct PropertyManager: View {
                                         .buttonStyle(.plain).help("删除驱动尺寸")
                                 }
                             }
+                            ForEach(SketchDimensionAxis.allCases) { axis in
+                                let dimension = axis == .horizontal ? entity.drivingWidth : entity.drivingHeight
+                                if let dimension {
+                                    HStack {
+                                        Text("\(axis == .horizontal ? "宽度" : "高度") = \(dimension, specifier: "%.4f")")
+                                        Spacer()
+                                        Button { model.removeRectangleDrivingDimension(axis) } label: { Image(systemName: "xmark") }
+                                            .buttonStyle(.plain).help("删除驱动尺寸")
+                                    }
+                                }
+                            }
                             ForEach((model.document.sketchLinks ?? []).filter { $0.first.entityID == entity.id || $0.second.entityID == entity.id }) { link in
                                 HStack {
-                                    Text(link.kind.isPointRelation ? "\(link.kind.rawValue) · \(link.first.position.rawValue) ↔ \(link.second.position.rawValue)" : link.kind.rawValue)
+                                    let relationName = link.kind == .pointOnLine || link.kind == .pointOnCircle
+                                        ? "重合"
+                                        : link.kind.rawValue
+                                    Text(link.kind.isPointRelation ? "\(relationName) · \(link.first.position.rawValue) ↔ \(link.second.position.rawValue)" : relationName)
                                     Spacer()
                                     Button { model.deleteSketchLink(link.id) } label: { Image(systemName: "xmark") }
                                         .buttonStyle(.plain).help("删除关系")
@@ -3075,11 +4617,15 @@ private struct PropertyManager: View {
         .foregroundStyle(CADTheme.treeText)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: model.selectedEntityID) {
-            model.relationFirstPoint = .start
-            model.relationTargetID = nil
-            model.relationSecondPoint = .start
+            if model.selectedSketchItems.count < 2 {
+                model.relationFirstPoint = .start
+                model.relationTargetID = nil
+                model.relationSecondPoint = .start
+            }
         }
-        .onChange(of: model.relationTargetID) { model.relationSecondPoint = .start }
+        .onChange(of: model.relationTargetID) {
+            if model.selectedSketchItems.count < 2 { model.relationSecondPoint = .start }
+        }
     }
 }
 
@@ -3181,6 +4727,16 @@ private struct NormalSelectionCanvas: View {
     @Bindable var model:WorkspaceModel
     @State private var hover:CGPoint?
 
+    func revolutionAxisSegments(size:CGSize)->[(RevolutionAxis,CGPoint,CGPoint)] {
+        guard model.isPickingRevolutionAxis,
+              let sourceID=model.isEditingRevolution ? model.revolutionSourceID : model.cutRevolutionSourceID,
+              let sketch=model.document.sketch(containing:sourceID) else { return [] }
+        return [(.horizontal,CGPoint(x:-10,y:0),CGPoint(x:10,y:0)),
+                (.vertical,CGPoint(x:0,y:-10),CGPoint(x:0,y:10))].map { axis,a,b in
+            (axis,screen(a,sketch:sketch,size:size),screen(b,sketch:sketch,size:size))
+        }
+    }
+
     func boundary(_ entity:SketchEntity)->[CGPoint] {
         switch entity.tool {
         case .line: [entity.start,entity.end]
@@ -3195,61 +4751,120 @@ private struct NormalSelectionCanvas: View {
         default: [entity.start]
         }
     }
-    func screen(_ point:CGPoint,sketch:StoredSketch,size:CGSize)->CGPoint {
+    func world(_ point:CGPoint,sketch:StoredSketch)->SIMD3<Float> {
         let support=sketch.support ?? SketchSupport.reference(sketch.plane)
         let o=support.origin,u=support.u,v=support.v
-        return model.camera.project(SIMD3(Float(o.x+Double(point.x)*u.x+Double(point.y)*v.x),Float(o.y+Double(point.x)*u.y+Double(point.y)*v.y),Float(o.z+Double(point.x)*u.z+Double(point.y)*v.z)),in:size)
+        return SIMD3(Float(o.x+Double(point.x)*u.x+Double(point.y)*v.x),Float(o.y+Double(point.x)*u.y+Double(point.y)*v.y),Float(o.z+Double(point.x)*u.z+Double(point.y)*v.z))
+    }
+    func screen(_ point:CGPoint,sketch:StoredSketch,size:CGSize)->CGPoint {
+        model.camera.project(world(point,sketch:sketch),in:size)
+    }
+    func closestFraction(_ point:CGPoint,_ a:CGPoint,_ b:CGPoint)->CGFloat {
+        let x=b.x-a.x,y=b.y-a.y
+        return max(0,min(1,((point.x-a.x)*x+(point.y-a.y)*y)/max(x*x+y*y,1e-12)))
     }
     func distance(_ point:CGPoint,_ a:CGPoint,_ b:CGPoint)->CGFloat {
         let x=b.x-a.x,y=b.y-a.y
-        let t=max(0,min(1,((point.x-a.x)*x+(point.y-a.y)*y)/max(x*x+y*y,1e-12)))
+        let t=closestFraction(point,a,b)
         return hypot(point.x-a.x-t*x,point.y-a.y-t*y)
+    }
+    func visible(_ world:SIMD3<Float>,at point:CGPoint,size:CGSize)->Bool {
+        model.camera.isVisible(world,at:point,in:size,mesh:model.visibleBodyMesh)
     }
     func sketchHit(_ point:CGPoint,size:CGSize)->(UUID,UUID)? {
         var nearest:(CGFloat,UUID,UUID)?
         for sketch in model.document.sketches where model.document.isSketchVisible(sketch.id) {
             for entity in sketch.entities {
-                let points=boundary(entity).map { screen($0,sketch:sketch,size:size) }
-                let d=points.count == 1 ? hypot(point.x-points[0].x,point.y-points[0].y) : zip(points,points.dropFirst()).map { distance(point,$0.0,$0.1) }.min() ?? .infinity
-                if d<8 && (nearest == nil || d<nearest!.0) { nearest=(d,sketch.id,entity.id) }
+                let geometry=boundary(entity)
+                let points=geometry.map { screen($0,sketch:sketch,size:size) }
+                guard !points.isEmpty else { continue }
+                for index in 0..<max(1,points.count-1) {
+                    let next=min(index+1,points.count-1)
+                    let t=closestFraction(point,points[index],points[next])
+                    let d=distance(point,points[index],points[next])
+                    guard d<8,nearest == nil || d<nearest!.0 else { continue }
+                    let local=CGPoint(x:geometry[index].x+(geometry[next].x-geometry[index].x)*t,y:geometry[index].y+(geometry[next].y-geometry[index].y)*t)
+                    let projected=CGPoint(x:points[index].x+(points[next].x-points[index].x)*t,y:points[index].y+(points[next].y-points[index].y)*t)
+                    if visible(world(local,sketch:sketch),at:projected,size:size) { nearest=(d,sketch.id,entity.id) }
+                }
             }
         }
         return nearest.map { ($0.1,$0.2) }
     }
-    func solidHover(_ point:CGPoint,size:CGSize)->(points:[CGPoint],isPoint:Bool)? {
+    func solidHover(_ point:CGPoint,size:CGSize)->(points:[CGPoint],isPoint:Bool,item:WorkspaceSelectionItem)? {
         guard model.document.bodyVisible != false,let mesh=model.extrusionMesh else { return nil }
         @MainActor func project(_ p:CADPoint3D)->CGPoint { model.camera.project(SIMD3(Float(p.x),Float(p.y),Float(p.z)),in:size) }
-        for vertex in mesh.topologyVertices ?? [] {
+        for (index,vertex) in (mesh.topologyVertices ?? []).enumerated() {
             let p=project(vertex)
-            if hypot(p.x-point.x,p.y-point.y)<5 { return ([p],true) }
+            let world=SIMD3(Float(vertex.x),Float(vertex.y),Float(vertex.z))
+            if hypot(p.x-point.x,p.y-point.y)<5 && visible(world,at:p,size:size) {
+                return ([p],true,.solidVertex(index))
+            }
         }
         var nearest:(CGFloat,Int)?
         for (index,edge) in mesh.edges.enumerated() {
-            let d=distance(point,project(edge.0),project(edge.1))
-            if d<7 && (nearest == nil || d<nearest!.0) { nearest=(d,index) }
+            let a=project(edge.0),b=project(edge.1)
+            let d=distance(point,a,b)
+            guard d<7,nearest == nil || d<nearest!.0 else { continue }
+            let t=Float(closestFraction(point,a,b))
+            let start=SIMD3(Float(edge.0.x),Float(edge.0.y),Float(edge.0.z))
+            let end=SIMD3(Float(edge.1.x),Float(edge.1.y),Float(edge.1.z))
+            let projected=CGPoint(x:a.x+(b.x-a.x)*CGFloat(t),y:a.y+(b.y-a.y)*CGFloat(t))
+            if visible(start+(end-start)*t,at:projected,size:size) { nearest=(d,index) }
         }
         guard let nearest else { return nil }
         let indices=mesh.edgeIDs.map { ids in ids.indices.filter { ids[$0] == ids[nearest.1] } } ?? [nearest.1]
-        return (indices.flatMap { [project(mesh.edges[$0].0),project(mesh.edges[$0].1)] },false)
+        let edgeID=Int(mesh.edgeIDs?[nearest.1] ?? UInt32(nearest.1))
+        return (indices.flatMap { [project(mesh.edges[$0].0),project(mesh.edges[$0].1)] },false,.solidEdge(edgeID))
     }
     var body:some View {
         GeometryReader { proxy in
             ZStack {
                 Canvas { context,size in
-                    if model.document.bodyVisible != false,let faceID=model.selectedSolidFaceID {
-                        for triangle in model.extrusionMesh?.triangles ?? [] where triangle.faceID == faceID {
+                    for (_,a,b) in revolutionAxisSegments(size:size) {
+                        var path=Path(); path.move(to:a); path.addLine(to:b)
+                        context.stroke(path,with:.color(.orange),style:StrokeStyle(lineWidth:2,dash:[7,4]))
+                    }
+                    let selectedFaces=Set(model.selectionItems.compactMap { item -> Int? in
+                        if case .solidFace(let id)=item { return id }
+                        return nil
+                    })
+                    if model.document.bodyVisible != false,!selectedFaces.isEmpty {
+                        for triangle in model.extrusionMesh?.triangles ?? [] where triangle.faceID.map(selectedFaces.contains) == true {
                             let points=[triangle.a,triangle.b,triangle.c].map { model.camera.project(SIMD3(Float($0.x),Float($0.y),Float($0.z)),in:size) }
                             var path=Path(); path.move(to:points[0]); path.addLines(Array(points.dropFirst())); path.closeSubpath()
                             context.fill(path,with:.color(.blue.opacity(0.25)))
+                        }
+                    }
+                    if model.document.bodyVisible != false,let mesh=model.extrusionMesh {
+                        for (index,vertex) in (mesh.topologyVertices ?? []).enumerated() where model.isSolidVertexSelected(index) {
+                            let p=model.camera.project(SIMD3(Float(vertex.x),Float(vertex.y),Float(vertex.z)),in:size)
+                            context.fill(Path(ellipseIn:CGRect(x:p.x-5,y:p.y-5,width:10,height:10)),with:.color(.blue))
+                        }
+                        for (index,edge) in mesh.edges.enumerated() {
+                            let edgeID=Int(mesh.edgeIDs?[index] ?? UInt32(index))
+                            guard model.isSolidEdgeSelected(edgeID) else { continue }
+                            let a=model.camera.project(SIMD3(Float(edge.0.x),Float(edge.0.y),Float(edge.0.z)),in:size)
+                            let b=model.camera.project(SIMD3(Float(edge.1.x),Float(edge.1.y),Float(edge.1.z)),in:size)
+                            var path=Path(); path.move(to:a); path.addLine(to:b)
+                            context.stroke(path,with:.color(.blue),lineWidth:3)
                         }
                     }
                     let hit=hover.flatMap { sketchHit($0,size:size) }
                     for sketch in model.document.sketches where model.document.isSketchVisible(sketch.id) {
                         for entity in sketch.entities {
                             let points=boundary(entity).map { screen($0,sketch:sketch,size:size) }
-                            let color:Color=hit?.1 == entity.id ? .orange : (model.selectedNormalSketchID == sketch.id ? .blue : Color(red:0.15,green:0.25,blue:0.38))
-                            if points.count == 1 { context.fill(Path(ellipseIn:CGRect(x:points[0].x-3,y:points[0].y-3,width:6,height:6)),with:.color(color)) }
-                            else { var path=Path(); path.addLines(points); context.stroke(path,with:.color(color),style:StrokeStyle(lineWidth:model.selectedNormalSketchID == sketch.id ? 2:1,dash:entity.isConstruction == true ? [5,4]:[])) }
+                            let selected=model.isSketchEntitySelected(entity.id)
+                            let color:Color=hit?.1 == entity.id ? .orange : (selected ? .blue : (model.selectedNormalSketchID == sketch.id ? Color.blue.opacity(0.7) : Color(red:0.15,green:0.25,blue:0.38)))
+                            if entity.tool == .text, let point=points.first {
+                                let text=entity.textContent?.isEmpty == false ? entity.textContent! : "草图文本"
+                                // Stored text height is in sketch coordinates.  Normal-view
+                                // labels remain readable at overview scale while retaining a
+                                // bounded visual distinction between different text heights.
+                                let fontSize=min(26,max(10,CGFloat(entity.textSize ?? 0.25)*42))
+                                context.draw(Text(text).font(.system(size:fontSize)).foregroundStyle(color),at:point,anchor:.bottomLeading)
+                            } else if points.count == 1 { context.fill(Path(ellipseIn:CGRect(x:points[0].x-3,y:points[0].y-3,width:6,height:6)),with:.color(color)) }
+                            else { var path=Path(); path.addLines(points); context.stroke(path,with:.color(color),style:StrokeStyle(lineWidth:selected ? 2.5 : (model.selectedNormalSketchID == sketch.id ? 2:1),dash:entity.isConstruction == true ? [5,4]:[])) }
                         }
                     }
                     if hit == nil,let hover,let edge=solidHover(hover,size:size) {
@@ -3262,15 +4877,38 @@ private struct NormalSelectionCanvas: View {
                     else { model.camera.zoom(by:exp(event.scrollingDeltaY*0.003)) }
                 },onMagnify:{ model.camera.zoom(by:1+$0) },onOrbitBegan:{ point,size in model.camera.beginOrbit(at:point,in:size,mesh:model.document.bodyVisible == false ? nil : model.extrusionMesh) },onOrbitDragged:{ delta,shift in
                     if shift { model.camera.pan(by:delta) } else { model.camera.orbit(by:delta) }
-                },onOrbitEnded:{ model.camera.endOrbit() }) { start,point,size,count in
+                },onOrbitEnded:{ model.camera.endOrbit() }) { start,point,size,count,controlHeld in
                     guard hypot(point.x-start.x,point.y-start.y)<4 else { return }
+                    if model.isPickingRevolutionAxis {
+                        let candidates=revolutionAxisSegments(size:size).map { ($0.0,distance(point,$0.1,$0.2)) }
+                        if let picked=candidates.min(by:{$0.1<$1.1}),picked.1<12 {
+                            if model.isEditingRevolution { model.revolutionAxis=picked.0 }
+                            if model.isEditingCutRevolution { model.cutRevolutionAxis=picked.0 }
+                            model.isPickingRevolutionAxis=false
+                            model.notice="已选择\(picked.0.rawValue)。"
+                        } else { model.notice="请点击橙色的草图旋转轴。" }
+                        return
+                    }
                     if let hit=sketchHit(point,size:size) {
-                        model.selectNormalSketch(hit.0,entityID:hit.1)
-                        if count == 2 && !model.isEditingFeatureCommand { model.enterSketchEditing(selecting:hit.1) }
+                        model.selectNormalSketch(hit.0,entityID:hit.1,additive:controlHeld)
+                        if count == 2 && !controlHeld && !model.isEditingFeatureCommand {
+                            model.enterSketchEditing(selecting:hit.1)
+                        }
                     } else {
-                        model.selectedNormalSketchID=nil; model.selectedEntityID=nil
-                        model.selectedSolidFace=model.document.bodyVisible == false ? nil : model.camera.face(at:point,in:size,mesh:model.extrusionMesh)
-                        model.selectedSolidFaceID=model.document.bodyVisible == false ? nil : model.camera.faceID(at:point,in:size,mesh:model.extrusionMesh)
+                        let solid=solidHover(point,size:size)
+                        let faceID=model.document.bodyVisible == false ? nil : model.camera.faceID(at:point,in:size,mesh:model.extrusionMesh)
+                        let face=model.document.bodyVisible == false ? nil : model.camera.face(at:point,in:size,mesh:model.extrusionMesh)
+                        if let item=solid?.item {
+                            model.selectedNormalSketchID=nil
+                            model.selectedSolidFace=nil
+                            model.applyWorkspaceSelection(item,additive:controlHeld)
+                        } else if let faceID {
+                            model.selectedNormalSketchID=nil
+                            model.applyWorkspaceSelection(.solidFace(faceID),additive:controlHeld)
+                            model.selectedSolidFace=model.isSolidFaceSelected(faceID) ? face : nil
+                        } else if !controlHeld {
+                            model.clearNormalSelection()
+                        }
                     }
                 }
             }
@@ -3309,7 +4947,7 @@ private struct PlaneSelectionCanvas: View {
                     model.camera.beginOrbit(at:point,in:size,mesh:model.visibleBodyMesh)
                 },onOrbitDragged:{ delta,shift in
                     if shift { model.camera.pan(by:delta) } else { model.camera.orbit(by:delta) }
-                },onOrbitEnded:{ model.camera.endOrbit() }) { _,point,size,_ in
+                },onOrbitEnded:{ model.camera.endOrbit() }) { _,point,size,_,_ in
                     if let support=model.camera.face(at:point,in:size,mesh:model.visibleBodyMesh) {
                         model.select(.front,support:support)
                     } else if model.visibleBodyMesh == nil {
@@ -3357,6 +4995,8 @@ private struct PlaneHitTarget: View {
 private struct SketchCanvas: View {
     @Bindable var model: WorkspaceModel
     @State private var hoverPoint: CGPoint?
+    @State private var armedCircleCenterID: UUID?
+    @State private var revealedCircleCenterID: UUID?
     @State private var constructionPoints: [CGPoint] = []
     @State private var tangentSource: SketchArcAttachment?
     @State private var previewStart: CGPoint?
@@ -3441,21 +5081,77 @@ private struct SketchCanvas: View {
                             if let first = points.first { path.move(to: CGPoint(x:center.x+first.x*size,y:center.y-first.y*size)); for point in points.dropFirst() { path.addLine(to:CGPoint(x:center.x+point.x*size,y:center.y-point.y*size)) } }
                         case .text:
                             let label = entity.textContent ?? "草图文本"
-                            context.draw(Text(label).font(.system(size:max(8,CGFloat(entity.textSize ?? 0.25)*size))).foregroundStyle(entity.id == model.selectedEntityID ? .blue : .black), at:start)
+                            context.draw(Text(label).font(.system(size:max(8,CGFloat(entity.textSize ?? 0.25)*size))).foregroundStyle(model.isSketchEntitySelected(entity.id) ? .blue : .black), at:start)
                         case .select: continue
                         }
                         if entity.tool == .polygon && entity.polygonCircleMode != nil {
                             let radius = hypot(end.x-start.x,end.y-start.y)
-                            context.stroke(Path(ellipseIn: CGRect(x: start.x-radius,y: start.y-radius,width: radius*2,height: radius*2)), with: .color(entity.id == model.selectedEntityID ? Color.blue.opacity(0.6) : Color.gray.opacity(0.6)), style: StrokeStyle(lineWidth: 0.7,dash: [5,3]))
+                            context.stroke(Path(ellipseIn: CGRect(x: start.x-radius,y: start.y-radius,width: radius*2,height: radius*2)), with: .color(model.isSketchEntitySelected(entity.id) ? Color.blue.opacity(0.6) : Color.gray.opacity(0.6)), style: StrokeStyle(lineWidth: 0.7,dash: [5,3]))
+                        }
+                        if entity.tool == .circle,
+                           revealedCircleCenterID == entity.id || model.selectedCircleCenterIDs.contains(entity.id) {
+                            let centerSelected=model.isSketchPointSelected(
+                                SketchPointReference(entityID:entity.id,position:.start)
+                            )
+                            let centerColor:Color=centerSelected ? .blue : .orange
+                            var centerMark=Path()
+                            centerMark.move(to:CGPoint(x:start.x-5,y:start.y))
+                            centerMark.addLine(to:CGPoint(x:start.x+5,y:start.y))
+                            centerMark.move(to:CGPoint(x:start.x,y:start.y-5))
+                            centerMark.addLine(to:CGPoint(x:start.x,y:start.y+5))
+                            context.stroke(centerMark,with:.color(centerColor),lineWidth:centerSelected ? 2.2 : 1.5)
+                            context.stroke(
+                                Path(ellipseIn:CGRect(x:start.x-3,y:start.y-3,width:6,height:6)),
+                                with:.color(centerColor),
+                                lineWidth:1.2
+                            )
                         }
                         if let dimension = entity.drivingSize {
                             context.draw(Text("\(entity.tool == .circle ? "R" : "L") \(dimension, specifier: "%.3f")")
                                 .font(.system(size: 10)).foregroundStyle(.blue), at: CGPoint(x: end.x+14,y: end.y-14))
                         }
+                        if let width = entity.drivingWidth {
+                            context.draw(Text("W \(width, specifier: "%.3f")")
+                                .font(.system(size: 10)).foregroundStyle(.blue), at: CGPoint(x: end.x+14,y: end.y-28))
+                        }
+                        if let height = entity.drivingHeight {
+                            context.draw(Text("H \(height, specifier: "%.3f")")
+                                .font(.system(size: 10)).foregroundStyle(.blue), at: CGPoint(x: end.x+14,y: end.y-14))
+                        }
                         let cursor = hoverPoint.map { CGPoint(x: ($0.x - center.x) / max(size, 1), y: (center.y - $0.y) / max(size, 1)) }
-                        let hovered = cursor.flatMap { SketchPicking.hit($0, entities: model.document.entities, tolerance: 10 / max(size, 1)) }?.entityID == entity.id
-                        let color: Color = entity.id == model.selectedEntityID ? .blue : (hovered ? .orange : .black)
-                    if entity.tool != .text { context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: entity.id == model.selectedEntityID ? 2.2 : 1.6, dash: entity.isConstruction == true ? [7, 4] : [])) }
+                        let revealedCenters=model.selectedCircleCenterIDs.union(
+                            revealedCircleCenterID.map { Set([$0]) } ?? []
+                        )
+                        let hovered = cursor.flatMap {
+                            SketchPicking.hit(
+                                $0,
+                                entities:model.document.entities,
+                                tolerance:10/max(size,1),
+                                revealedCircleCenters:revealedCenters
+                            )
+                        }?.entityID == entity.id
+                        let selected=model.isSketchEntitySelected(entity.id)
+                        let color: Color = selected ? .blue : (hovered ? .orange : .black)
+                    if entity.tool != .text { context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: selected ? 2.2 : 1.6, dash: entity.isConstruction == true ? [7, 4] : [])) }
+                    }
+                    for dimension in model.document.sketchDimensions ?? [] {
+                        guard let labelPosition=dimension.labelPosition else { continue }
+                        let label:String
+                        switch dimension.kind {
+                        case .distance: label="L"
+                        case .horizontal: label="H"
+                        case .vertical: label="V"
+                        }
+                        let screen=CGPoint(
+                            x:center.x+labelPosition.x*size,
+                            y:center.y-labelPosition.y*size
+                        )
+                        context.draw(
+                            Text("\(label) \(dimension.value, specifier: "%.3f")")
+                                .font(.system(size:10,weight:.medium))
+                                .foregroundStyle(.blue),
+                            at:screen
+                        )
                     }
                     if let start = previewStart, let end = previewEnd {
                         var preview = Path()
@@ -3570,7 +5266,15 @@ private struct SketchCanvas: View {
                             let p=CGPoint(x:center.x+hit.point.x*size,y:center.y-hit.point.y*size)
                             context.stroke(Path(ellipseIn:CGRect(x:p.x-4,y:p.y-4,width:8,height:8)),with:.color(.orange),lineWidth:2)
                         }
-                        if let hit = SketchPicking.hit(local, entities: model.document.entities, tolerance: 10/max(size, 1)) {
+                        let revealedCenters=model.selectedCircleCenterIDs.union(
+                            revealedCircleCenterID.map { Set([$0]) } ?? []
+                        )
+                        if let hit = SketchPicking.hit(
+                            local,
+                            entities:model.document.entities,
+                            tolerance:10/max(size,1),
+                            revealedCircleCenters:revealedCenters
+                        ) {
                             let point = CGPoint(x: center.x+hit.point.x*size, y: center.y-hit.point.y*size)
                             context.stroke(Path(ellipseIn: CGRect(x: point.x-4, y: point.y-4, width: 8, height: 8)), with: .color(hit.entityID != nil && hit.entityID == model.selectedEntityID ? .blue : .orange), lineWidth: 2)
                         }
@@ -3585,9 +5289,65 @@ private struct SketchCanvas: View {
                 Text("\(model.document.sketchSupport != nil ? "实体平面" : (model.document.sketchPlane?.rawValue ?? "基准面")) · 草图")
                     .font(.system(size: 11)).foregroundStyle(.blue)
                     .position(CGPoint(x:center.x,y:center.y-size*0.62).applying(transform))
-                SketchInputSurface(onHover: { hoverPoint = canProject ? $0?.applying(inverse) : nil }, onPreview: { rawStart, rawEnd in
+                SketchInputSurface(onHover: { rawPoint in
+                    hoverPoint=canProject ? rawPoint?.applying(inverse) : nil
+                    if let point=hoverPoint {
+                        let local=CGPoint(
+                            x:(point.x-center.x)/max(size,1),
+                            y:(center.y-point.y)/max(size,1)
+                        )
+                        let tolerance=10/max(size,1)
+                        if let revealedID=revealedCircleCenterID,
+                           let circle=model.document.entities.first(where:{$0.id == revealedID && $0.tool == .circle}) {
+                            let radius=hypot(circle.end.x-circle.start.x,circle.end.y-circle.start.y)
+                            if hypot(local.x-circle.start.x,local.y-circle.start.y) > radius+tolerance {
+                                revealedCircleCenterID=nil
+                                armedCircleCenterID=nil
+                            }
+                        }
+                        if revealedCircleCenterID == nil,let armedID=armedCircleCenterID,
+                           let circle=model.document.entities.first(where:{$0.id == armedID && $0.tool == .circle}) {
+                            let radius=hypot(circle.end.x-circle.start.x,circle.end.y-circle.start.y)
+                            let distance=hypot(local.x-circle.start.x,local.y-circle.start.y)
+                            if distance < radius {
+                                revealedCircleCenterID=armedID
+                            } else if distance > radius+tolerance {
+                                armedCircleCenterID=nil
+                            }
+                        }
+                        if revealedCircleCenterID == nil {
+                            let rim = model.document.entities
+                                .filter { $0.tool == .circle }
+                                .min { lhs,rhs in
+                                    let lr=hypot(lhs.end.x-lhs.start.x,lhs.end.y-lhs.start.y)
+                                    let rr=hypot(rhs.end.x-rhs.start.x,rhs.end.y-rhs.start.y)
+                                    let ld=abs(hypot(local.x-lhs.start.x,local.y-lhs.start.y)-lr)
+                                    let rd=abs(hypot(local.x-rhs.start.x,local.y-rhs.start.y)-rr)
+                                    return ld<rd
+                                }
+                            if let rim {
+                                let radius=hypot(rim.end.x-rim.start.x,rim.end.y-rim.start.y)
+                                let distance=abs(hypot(local.x-rim.start.x,local.y-rim.start.y)-radius)
+                                if distance<=tolerance { armedCircleCenterID=rim.id }
+                            }
+                        }
+                    } else {
+                        armedCircleCenterID=nil
+                        revealedCircleCenterID=nil
+                    }
+                    if model.isEditingDimension,let point=hoverPoint {
+                        model.updateDimensionPlacement(
+                            CGPoint(x:(point.x-center.x)/max(size,1),y:(center.y-point.y)/max(size,1))
+                        )
+                    }
+                }, onPreview: { rawStart, rawEnd in
                     guard canProject else { return }
                     let start=rawStart?.applying(inverse),end=rawEnd?.applying(inverse)
+                    if model.isEditingDimension {
+                        previewStart=nil
+                        previewEnd=nil
+                        return
+                    }
                     if model.sketchTool == .select {
                         if model.sketchCornerMode != nil { return }
                         previewStart = nil
@@ -3596,7 +5356,10 @@ private struct SketchCanvas: View {
                             model.previewSketchDrag(
                                 from: CGPoint(x: (start.x-center.x)/max(size, 1), y: (center.y-start.y)/max(size, 1)),
                                 to: CGPoint(x: (end.x-center.x)/max(size, 1), y: (center.y-end.y)/max(size, 1)),
-                                tolerance: 10/max(size, 1))
+                                tolerance: 10/max(size, 1),
+                                revealedCircleCenters:model.selectedCircleCenterIDs.union(
+                                    revealedCircleCenterID.map { Set([$0]) } ?? []
+                                ))
                         } else { model.finishSketchDrag() }
                     } else if model.sketchTool == .slot || model.sketchTool == .ellipse || model.sketchTool == .spline || model.sketchTool == .text || model.sketchTool == .point {
                         previewStart = nil; previewEnd = nil
@@ -3608,7 +5371,16 @@ private struct SketchCanvas: View {
                     guard canProject else { return rawPoint }
                     let point=rawPoint.applying(inverse)
                     let local = CGPoint(x: (point.x-center.x)/max(size, 1), y: (center.y-point.y)/max(size, 1))
-                    let snapped = model.sketchTool == .select ? local : (SketchPicking.hit(local, entities: model.document.entities + referenceEdges, tolerance: 10/max(size, 1))?.point ?? local)
+                    let snapped = model.sketchTool == .select ? local : (
+                        SketchPicking.hit(
+                            local,
+                            entities:model.document.entities + referenceEdges,
+                            tolerance:10/max(size,1),
+                            revealedCircleCenters:model.selectedCircleCenterIDs.union(
+                                revealedCircleCenterID.map { Set([$0]) } ?? []
+                            )
+                        )?.point ?? local
+                    )
                     return CGPoint(x: center.x+snapped.x*size, y: center.y-snapped.y*size).applying(transform)
                 }, onScroll: { event in
                     if event.hasPreciseScrollingDeltas {
@@ -3625,21 +5397,46 @@ private struct SketchCanvas: View {
                     else { model.camera.orbit(by:delta) }
                 }, onOrbitEnded: {
                     model.camera.endOrbit()
-                }) { rawStart, rawEnd, canvasSize, clickCount in
+                }) { rawStart, rawEnd, canvasSize, clickCount, controlHeld in
                     guard model.isEditingSketch, canProject else { return }
                     let start=rawStart.applying(inverse),end=rawEnd.applying(inverse)
                     let safeSize = max(size, 1)
+                    let local=CGPoint(x:(end.x-center.x)/safeSize,y:(center.y-end.y)/safeSize)
+                    if model.isEditingDimension {
+                        model.handleDimensionClick(at:local,screenPoint:rawEnd,tolerance:10/safeSize)
+                        return
+                    }
                     if model.sketchCornerMode != nil {
-                        model.applySketchCorner(at:CGPoint(x:(end.x-center.x)/safeSize,y:(center.y-end.y)/safeSize),scale:safeSize)
+                        model.applySketchCorner(at:local,scale:safeSize)
                         return
                     }
                     if model.sketchTool == .select {
                         if hypot(end.x-start.x, end.y-start.y) > 3 {
                             model.previewSketchDrag(
                                 from: CGPoint(x: (start.x-center.x)/safeSize, y: (center.y-start.y)/safeSize),
-                                to: CGPoint(x: (end.x-center.x)/safeSize, y: (center.y-end.y)/safeSize), tolerance: 10/safeSize)
+                                to: CGPoint(x: (end.x-center.x)/safeSize, y: (center.y-end.y)/safeSize),
+                                tolerance: 10/safeSize,
+                                revealedCircleCenters:revealedCircleCenterID.map { Set([$0]) } ?? [])
                         }
-                        model.selectSketchEntity(at: end, size: canvasSize, scale: safeSize, center: center)
+                        if let revealedCircleCenterID {
+                            model.selectSketchEntity(
+                                at:end,
+                                size:canvasSize,
+                                scale:safeSize,
+                                center:center,
+                                additive:controlHeld,
+                                revealedCircleCenters:model.selectedCircleCenterIDs.union([revealedCircleCenterID])
+                            )
+                        } else {
+                            model.selectSketchEntity(
+                                at:end,
+                                size:canvasSize,
+                                scale:safeSize,
+                                center:center,
+                                additive:controlHeld,
+                                revealedCircleCenters:model.selectedCircleCenterIDs
+                            )
+                        }
                         return
                     }
                     if model.sketchTool == .point {
@@ -3792,28 +5589,46 @@ private struct SketchCanvas: View {
                     model.addSketchEntity(entity)
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .allowsHitTesting(model.isEditingSketch && !model.isEditingDimension)
-                if model.isEditingDimension,
-                   let entity = model.document.entities.first(where: { $0.id == model.selectedEntityID }) {
-                    Text(String(format: "%.2f", model.sketchDimensionValue))
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 3)
-                        .background(CADTheme.accent, in: Capsule())
-                        .position(
-                            x: center.x + entity.end.x * size,
-                            y: center.y - entity.end.y * size - 16
-                        )
+                .allowsHitTesting(model.isEditingSketch)
+                if model.isEditingDimension,model.dimensionEditorActive {
+                    HStack(spacing:4) {
+                        TextField("尺寸",value:$model.sketchDimensionValue,format:.number.precision(.fractionLength(3)))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width:82)
+                            .onSubmit { model.finishDimensionEdit() }
+                        Button {
+                            model.finishDimensionEdit()
+                        } label: {
+                            Image(systemName:"checkmark")
+                        }
+                        .buttonStyle(.borderless)
+                        Button {
+                            model.cancelDimensionEdit()
+                        } label: {
+                            Image(systemName:"xmark")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(4)
+                    .background(.regularMaterial,in:RoundedRectangle(cornerRadius:6))
+                    .position(model.dimensionEditorPoint)
+                } else if model.isEditingDimension,let draft=model.dimensionDraft {
+                    Text("\(draft.kind.rawValue)  \(draft.value, specifier: "%.3f")")
+                        .font(.system(size:10,weight:.medium))
+                        .foregroundStyle(CADTheme.accent)
+                        .padding(.horizontal,6).padding(.vertical,3)
+                        .background(.regularMaterial,in:Capsule())
+                        .position(hoverPoint?.applying(transform) ?? CGPoint(x:center.x,y:center.y))
                         .allowsHitTesting(false)
                 }
             }
-            .onChange(of: model.document.activeSketchID) { constructionPoints.removeAll(); previewStart=nil; previewEnd=nil; hoverPoint=nil; tangentSource=nil }
+            .onChange(of: model.document.activeSketchID) { constructionPoints.removeAll(); previewStart=nil; previewEnd=nil; hoverPoint=nil; tangentSource=nil; armedCircleCenterID=nil; revealedCircleCenterID=nil }
             .onChange(of: model.sketchTool) { constructionPoints.removeAll(); tangentSource = nil }
             .onChange(of: model.sketchSlotMethod) { constructionPoints.removeAll() }
             .onChange(of: model.sketchArcMethod) { constructionPoints.removeAll(); tangentSource = nil }
             .onChange(of: model.sketchCircleMethod) { constructionPoints.removeAll() }
             .onChange(of: model.sketchRectangleMethod) { constructionPoints.removeAll() }
-            .onChange(of: model.isEditingSketch) { constructionPoints.removeAll() }
+            .onChange(of: model.isEditingSketch) { constructionPoints.removeAll(); armedCircleCenterID=nil; revealedCircleCenterID=nil }
             .onDeleteCommand { model.deleteSelectedEntity() }
         }
     }
@@ -3828,7 +5643,7 @@ private struct SketchInputSurface: NSViewRepresentable {
     let onOrbitBegan: (CGPoint, CGSize) -> Void
     let onOrbitDragged: (CGPoint, Bool) -> Void
     let onOrbitEnded: () -> Void
-    let onDrag: (CGPoint, CGPoint, CGSize, Int) -> Void
+    let onDrag: (CGPoint, CGPoint, CGSize, Int, Bool) -> Void
 
     func makeNSView(context: Context) -> SketchInputView {
         let view = SketchInputView()
@@ -3859,7 +5674,7 @@ private struct SketchInputSurface: NSViewRepresentable {
 }
 
 private final class SketchInputView: NSView {
-    var onDrag: ((CGPoint, CGPoint, CGSize, Int) -> Void)?
+    var onDrag: ((CGPoint, CGPoint, CGSize, Int, Bool) -> Void)?
     var onHover: ((CGPoint?) -> Void)?
     var onPreview: ((CGPoint?, CGPoint?) -> Void)?
     var resolvePoint: ((CGPoint) -> CGPoint)?
@@ -3884,8 +5699,8 @@ private final class SketchInputView: NSView {
     override func mouseExited(with event: NSEvent) { onHover?(nil) }
     override func mouseDragged(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        onHover?(point)
         onPreview?(dragStart, resolvePoint?(point) ?? point)
+        onHover?(point)
     }
 
     override func scrollWheel(with event: NSEvent) { onScroll?(event) }
@@ -3928,7 +5743,13 @@ private final class SketchInputView: NSView {
         }
         guard let start = dragStart else { return }
         let end = convert(event.locationInWindow, from: nil)
-        onDrag?(start, resolvePoint?(end) ?? end, bounds.size, event.clickCount)
+        onDrag?(
+            start,
+            resolvePoint?(end) ?? end,
+            bounds.size,
+            event.clickCount,
+            event.modifierFlags.contains(.control)
+        )
     }
 }
 

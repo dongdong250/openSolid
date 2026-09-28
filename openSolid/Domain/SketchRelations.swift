@@ -17,6 +17,7 @@ struct SketchLink: Codable, Equatable, Identifiable {
         case horizontal = "水平对齐"
         case vertical = "竖直对齐"
         case parallel = "平行"
+        case collinear = "共线"
         case perpendicular = "垂直"
         case equal = "相等（长度／半径）"
         case concentric = "同心"
@@ -25,7 +26,8 @@ struct SketchLink: Codable, Equatable, Identifiable {
         case midpoint = "中点"
         case pointOnLine = "点在线上"
         case pointOnCircle = "点在圆上"
-        var isSymmetric: Bool { self != .midpoint && self != .pointOnLine && self != .pointOnCircle }
+        case symmetry = "对称"
+        var isSymmetric: Bool { self != .midpoint && self != .pointOnLine && self != .pointOnCircle && self != .symmetry }
         var isPointRelation: Bool { self == .coincident || self == .horizontal || self == .vertical || self == .concentric }
         var id: String { rawValue }
     }
@@ -33,6 +35,35 @@ struct SketchLink: Codable, Equatable, Identifiable {
     var kind: Kind
     var first: SketchPointReference
     var second: SketchPointReference
+    /// For symmetry constraint: the axis entity (a line) about which first and second are symmetric.
+    var axisEntityID: UUID? = nil
+}
+
+struct SketchDimensionReference: Codable, Equatable, Hashable {
+    var entityID: UUID
+    /// nil means the whole entity (currently used for lines). A value means a
+    /// concrete point carried by the entity's start/end coordinates.
+    var point: SketchPointReference.Position? = nil
+}
+
+struct SketchDimensionConstraint: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable, CaseIterable, Identifiable {
+        case distance = "直线距离"
+        case horizontal = "水平距离"
+        case vertical = "竖直距离"
+        var id: String { rawValue }
+    }
+
+    var id = UUID()
+    var first: SketchDimensionReference
+    var second: SketchDimensionReference
+    var kind: Kind
+    var value: Double
+    var labelPosition: CGPoint? = nil
+
+    func references(_ entityID: UUID) -> Bool {
+        first.entityID == entityID || second.entityID == entityID
+    }
 }
 
 /// Point relations are linear equalities. Coordinate groups solve them exactly,
@@ -40,12 +71,32 @@ struct SketchLink: Codable, Equatable, Identifiable {
 enum SketchRelationSolver {
     static func supports(_ reference: SketchPointReference, in entities: [SketchEntity]) -> Bool {
         guard let entity = entities.first(where: { $0.id == reference.entityID }) else { return false }
-        return entity.tool == .line || ((entity.tool == .circle || entity.tool == .point || entity.polygonCircleMode != nil) && reference.position == .start)
+        return entity.tool == .line || ((entity.tool == .circle || entity.tool == .arc || entity.tool == .point || entity.polygonCircleMode != nil) && reference.position == .start)
     }
 
-    static func solve(original: [SketchEntity], proposed: [SketchEntity], links: [SketchLink], drivingID: UUID?) -> [SketchEntity]? {
+    static func solve(
+        original: [SketchEntity],
+        proposed proposedInput: [SketchEntity],
+        links: [SketchLink],
+        dimensions: [SketchDimensionConstraint] = [],
+        drivingID: UUID?
+    ) -> [SketchEntity]? {
+        var proposed = proposedInput
         guard original.count == proposed.count, zip(original,proposed).allSatisfy({ $0.id == $1.id }) else { return nil }
         guard Set(original.map(\.id)).count == original.count else { return nil }
+        for index in proposed.indices {
+            guard proposed[index].tool == .rectangle else {
+                guard proposed[index].drivingWidth == nil, proposed[index].drivingHeight == nil else { return nil }
+                continue
+            }
+            for (parameter, value) in [(SketchParameter.width, proposed[index].drivingWidth),
+                                       (SketchParameter.height, proposed[index].drivingHeight)] {
+                guard let value else { continue }
+                guard value.isFinite, value > 1e-8,
+                      let adjusted = parameter.applying(value, to: proposed[index]) else { return nil }
+                proposed[index] = adjusted
+            }
+        }
         guard proposed.allSatisfy({ entity in
             if entity.tool == .arc { return entity.arcSweep.isFinite && abs(entity.arcSweep) > 1e-8 && abs(entity.arcSweep) < 2 * .pi && entity.arcRadius.isFinite && entity.arcRadius > 1e-8 }
                 if entity.tool == .slot {
@@ -81,7 +132,7 @@ enum SketchRelationSolver {
             if entity.tool == .line {
                 if (entity.relations ?? []).contains(.horizontal) { unite(index*4+1,index*4+3) }
                 if (entity.relations ?? []).contains(.vertical) { unite(index*4,index*4+2) }
-            } else if entity.tool == .circle {
+            } else if entity.tool == .circle || entity.tool == .arc {
                 if (entity.relations ?? []).contains(.horizontal) { axisAnchors.insert(index*4+1) }
                 if (entity.relations ?? []).contains(.vertical) { axisAnchors.insert(index*4) }
             } else if entity.tool == .point {
@@ -149,9 +200,15 @@ enum SketchRelationSolver {
         for (before,after) in zip(original,result) where after.tool == .line {
             if hypot(before.end.x-before.start.x,before.end.y-before.start.y) > 1e-8 && hypot(after.end.x-after.start.x,after.end.y-after.start.y) <= 1e-8 { return nil }
         }
-        if links.contains(where: { !$0.kind.isPointRelation }) || result.contains(where: { $0.drivingSize != nil }) {
+        if links.contains(where: { !$0.kind.isPointRelation }) || !dimensions.isEmpty || result.contains(where: { $0.drivingSize != nil }) {
             let orderedGroups = groups.values.sorted { ($0.min() ?? 0) < ($1.min() ?? 0) }
-            guard let solved = SketchNonlinearSolver.solve(entities: result, groups: orderedGroups, links: links, drivingID: drivingID) else { return nil }
+            guard let solved = SketchNonlinearSolver.solve(
+                entities: result,
+                groups: orderedGroups,
+                links: links,
+                dimensions: dimensions,
+                drivingID: drivingID
+            ) else { return nil }
             return SketchArcGeometry.solveAttachments(original: original,proposed: solved,drivingID: drivingID)
         }
         return SketchArcGeometry.solveAttachments(original: original,proposed: result,drivingID: drivingID)

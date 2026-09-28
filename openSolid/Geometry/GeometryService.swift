@@ -32,7 +32,7 @@ enum GeometryServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .libraryUnavailable(let detail): "OCCT 几何内核未加载：\(detail)"
-        case .invalidProfile: "请选择有效的闭合矩形、圆形或多边形轮廓，并检查特征依赖与参数。"
+        case .invalidProfile: "请选择有效的闭合矩形、圆形、多边形或槽口轮廓，并检查特征依赖与参数。"
         case .kernelFailure(let detail): detail.isEmpty ? "OCCT 几何计算失败。" : detail
         case .malformedMesh: "OCCT 返回的三角网格数据无效。"
         }
@@ -104,7 +104,7 @@ final class GeometryService {
             guard hole.isValid else { throw GeometryServiceError.kernelFailure("孔类型、尺寸或位置无效。") }
             for position in hole.positions {
                 let profile=SketchEntity(tool:.circle,start:position,end:CGPoint(x:position.x+hole.diameter/2,y:position.y))
-                let sketch=StoredSketch(id:UUID(),plane:.front,entities:[profile],links:nil,support:hole.support)
+                let sketch=StoredSketch(id:UUID(),plane:.front,entities:[profile],links:nil,dimensions:nil,support:hole.support)
                 let parameters=ExtrusionParameters(endCondition:hole.throughAll ? .throughAll : .blind,reversed:hole.reversed)
                 modifier += try featureParameters(entity:profile,sketch:sketch,extrusion:ExtrusionFeature(sourceEntityID:profile.id,depth:hole.depth,parameters:parameters),revolution:nil,isCut:true)
                 modifier += [hole.type == .simple ? 0 : (hole.type == .counterbore ? 1 : 2),hole.headDiameter,hole.headDepth,hole.countersinkAngle]
@@ -222,6 +222,12 @@ final class GeometryService {
             p[20]=1
             p.replaceSubrange(21...32,with:[support.origin.x,support.origin.y,support.origin.z,support.u.x,support.u.y,support.u.z,support.v.x,support.v.y,support.v.z,support.normal.x,support.normal.y,support.normal.z])
         }
+        if entity.tool == .slot {
+            guard let width=entity.slotWidth, width.isFinite, width > 0,
+                  hypot(entity.end.x-entity.start.x,entity.end.y-entity.start.y)>0.00001 else { throw GeometryServiceError.invalidProfile }
+            p[3]=width
+            p += [Double(entity.slotArcCenter?.x ?? 0),Double(entity.slotArcCenter?.y ?? 0),entity.slotArcSweepRadians ?? 0]
+        }
         return p
     }
 
@@ -231,7 +237,8 @@ final class GeometryService {
         case .rectangle: 0
         case .circle: 1
         case .polygon: entity.polygonCircleMode == .inscribed ? 4 : (entity.polygonCircleMode == .circumscribed ? 3 : 2)
-        case .line, .arc, .slot, .ellipse, .point, .spline, .text, .select: throw GeometryServiceError.invalidProfile
+        case .slot: 5
+        case .line, .arc, .ellipse, .point, .spline, .text, .select: throw GeometryServiceError.invalidProfile
         }
     }
 }

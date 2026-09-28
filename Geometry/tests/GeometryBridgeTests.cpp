@@ -66,6 +66,32 @@ void testPolygonExtrusionOnEveryPlane() {
     }
 }
 
+void testSlotExtrusion() {
+    auto makeSlot=[](bool curved) {
+        std::array<double,36> p{};
+        p[0]=0; p[1]=OS_GEOMETRY_FRONT; p[2]=OS_GEOMETRY_SLOT; p[3]=1;
+        p[4]=curved ? 2 : -1; p[5]=0;
+        p[6]=curved ? 0 : 1; p[7]=curved ? 2 : 0;
+        p[8]=2; p[13]=OS_GEOMETRY_REVOLUTION_VERTICAL; p[14]=360;
+        if (curved) { p[33]=0; p[34]=0; p[35]=std::acos(-1.0)/2; }
+        return p;
+    };
+    for (bool curved : {false,true}) {
+        auto parameters=makeSlot(curved);
+        OSGeometryMesh mesh{}; char error[256]{};
+        require(os_geometry_build_features(parameters.data(),parameters.size(),nullptr,0,0,0.01,&mesh,error,sizeof(error)) == 0,
+                std::string("槽口拉伸失败：")+error);
+        const double expected=curved ? 2*(std::acos(-1.0)+std::acos(-1.0)/4) : 2*(2+std::acos(-1.0)/4);
+        require(std::abs(mesh.volume-expected)<0.03,"槽口拉伸体积不符");
+        os_geometry_mesh_free(&mesh);
+    }
+    auto shortParameters=makeSlot(false);
+    OSGeometryMesh invalid{}; char error[256]{};
+    require(os_geometry_build_features(shortParameters.data(),33,nullptr,0,0,0.01,&invalid,error,sizeof(error)) != 0,
+            "缺少槽口扩展参数时必须拒绝构建");
+    os_geometry_mesh_free(&invalid);
+}
+
 void testInvalidProfilesAndDepth() {
     OSGeometryMesh mesh{};
     char error[256]{};
@@ -304,6 +330,7 @@ int main() {
     testParametricFeatures();
     testRectanglesAndCirclesOnEveryPlane();
     testPolygonExtrusionOnEveryPlane();
+    testSlotExtrusion();
     testRegularPolygonProfiles();
     testInvalidProfilesAndDepth();
     testRevolutionsOnEveryPlane();

@@ -37,7 +37,7 @@ struct FeatureParameterTests {
         document.extrusion=ExtrusionFeature(sourceEntityID:id,depth:2,parameters:e)
         document.hole=hole
         let restored=try JSONDecoder().decode(CADDocument.self,from:JSONEncoder().encode(document))
-        precondition(restored == document && restored.formatVersion == 4)
+        precondition(restored == document && restored.formatVersion == 5)
         document.hole=nil
         document.linearPattern=LinearPatternFeature(instanceCount:3,spacing:5,axis:.x,parameters:pattern)
         let patterned=try JSONDecoder().decode(CADDocument.self,from:JSONEncoder().encode(document))

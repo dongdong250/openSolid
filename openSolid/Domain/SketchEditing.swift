@@ -132,7 +132,7 @@ enum SketchEditing {
             result.end=result.start
             return result
         }
-        if entity.tool == .circle {
+        if entity.tool == .circle || entity.tool == .arc {
             var dx: CGFloat = 0, dy: CGFloat = 0
             for relation in entity.relations ?? [] {
                 if relation == .horizontal { dy = -result.start.y }

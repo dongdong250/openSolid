@@ -232,6 +232,26 @@ final class ViewportCamera {
         return closest?.1
     }
 
+    /// Test a projected reference against the frontmost solid triangle.  The
+    /// tolerance admits references lying on the face itself (including edges).
+    func isVisible(_ world: SIMD3<Float>, at point: CGPoint, in size: CGSize, mesh: ExtrusionMesh?) -> Bool {
+        guard let mesh else { return true }
+        let referenceDepth=depth(of:world)
+        for triangle in mesh.triangles {
+            let vertices=[triangle.a,triangle.b,triangle.c].map { SIMD3<Float>(Float($0.x),Float($0.y),Float($0.z)) }
+            let projected=vertices.map { project($0,in:size) }
+            let a=projected[0],b=projected[1],c=projected[2]
+            let denominator=(b.y-c.y)*(a.x-c.x)+(c.x-b.x)*(a.y-c.y)
+            guard abs(denominator)>1e-6 else { continue }
+            let w0=((b.y-c.y)*(point.x-c.x)+(c.x-b.x)*(point.y-c.y))/denominator
+            let w1=((c.y-a.y)*(point.x-c.x)+(a.x-c.x)*(point.y-c.y))/denominator
+            guard w0 >= -1e-6,w1 >= -1e-6,w0+w1 <= 1+1e-6 else { continue }
+            let surface=vertices[0]*Float(w0)+vertices[1]*Float(w1)+vertices[2]*Float(1-w0-w1)
+            if depth(of:surface)+0.001 < referenceDepth { return false }
+        }
+        return true
+    }
+
     func face(at point: CGPoint,in size: CGSize,mesh: ExtrusionMesh?) -> SketchSupport? {
         guard let mesh else { return nil }
         var nearest: (Float,SketchSupport)?

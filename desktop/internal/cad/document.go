@@ -16,10 +16,13 @@ type FeatureKind string
 
 // Feature kinds, as the feature manager lists them.
 const (
-	FeatExtrude FeatureKind = "extrude"
-	FeatRevolve FeatureKind = "revolve"
-	FeatHole    FeatureKind = "hole"
-	FeatPattern FeatureKind = "pattern"
+	FeatExtrude  FeatureKind = "extrude"
+	FeatRevolve  FeatureKind = "revolve"
+	FeatHole     FeatureKind = "hole"
+	FeatPattern  FeatureKind = "pattern"
+	FeatChamfer  FeatureKind = "chamfer"
+	FeatFillet   FeatureKind = "fillet"
+	FeatCircular FeatureKind = "circularPattern"
 )
 
 // Feature is one entry of the part's ordered history.
@@ -44,8 +47,14 @@ type Feature struct {
 	SourceFeature    string      `json:"sourceFeature"`
 	Count            int         `json:"count"`
 	Spacing          Vec3        `json:"spacing"`
-	Suppressed       bool        `json:"suppressed"`
-	Error            string      `json:"error,omitempty"`
+	// Detail features: chamfer distance, fillet radius, and the edges the
+	// user picked, stored as endpoints because the kernel has no persistent
+	// topology ids yet.
+	Distance   float64   `json:"distance"`
+	Radius     float64   `json:"radius"`
+	Edges      []EdgeRef `json:"edges,omitempty"`
+	Suppressed bool      `json:"suppressed"`
+	Error      string    `json:"error,omitempty"`
 }
 
 // Document is a part: its sketches, its ordered feature history and nothing
@@ -154,17 +163,24 @@ func (d *Document) Rebuild() *BuildResult {
 			continue
 		}
 		res.Effects[f.ID] = mesh
+		ops := f.Op
 		switch f.Kind {
 		case FeatPattern:
-			res.Ops[f.ID] = res.Ops[f.SourceFeature]
-		default:
-			res.Ops[f.ID] = f.Op
+			ops = res.Ops[f.SourceFeature]
+		case FeatChamfer, FeatFillet:
+			// Detail features cut the bodies while they build; there is no
+			// separate cutter to apply here.
+			ops = "detail"
 		}
-		if res.Ops[f.ID] == "cut" {
+		res.Ops[f.ID] = ops
+		switch ops {
+		case "cut":
 			for i := range res.Bodies {
 				res.Bodies[i] = Subtract(res.Bodies[i], mesh)
 			}
-		} else {
+		case "detail":
+			// already applied
+		default:
 			res.Bodies = append(res.Bodies, mesh)
 		}
 	}
@@ -219,8 +235,97 @@ func (d *Document) featureMesh(f *Feature, res *BuildResult) (*Mesh, error) {
 			out.Append(src.Translate(d))
 		}
 		return out, nil
+	case FeatCircular:
+		src := res.Effects[f.SourceFeature]
+		if src == nil {
+			return nil, fmt.Errorf("圆周阵列的源特征没有生成实体")
+		}
+		if res.Ops[f.SourceFeature] != "boss" {
+			return nil, fmt.Errorf("圆周阵列只支持凸台类源特征")
+		}
+		count := f.Count
+		if count < 2 {
+			return nil, fmt.Errorf("圆周阵列数量至少为 2")
+		}
+		angle := f.Angle
+		if angle <= 0 || angle > 360 {
+			angle = 360
+		}
+		var axis Vec3
+		switch f.Axis {
+		case "x":
+			axis = V3(1, 0, 0)
+		case "y":
+			axis = V3(0, 1, 0)
+		default:
+			axis = V3(0, 0, 1)
+		}
+		step := angle * math.Pi / 180 / float64(count)
+		out := &Mesh{}
+		for i := 1; i < count; i++ {
+			out.Append(RotateMesh(src, axis, step*float64(i)))
+		}
+		return out, nil
+	case FeatChamfer, FeatFillet:
+		return d.detailMesh(f, res)
 	}
 	return nil, fmt.Errorf("未知特征类型")
+}
+
+// detailMesh applies a chamfer or fillet to the picked edges. It matches every
+// edge before cutting anything, so a model whose edges changed fails the whole
+// feature instead of rounding half of it.
+func (d *Document) detailMesh(f *Feature, res *BuildResult) (*Mesh, error) {
+	if len(f.Edges) == 0 {
+		return nil, fmt.Errorf("未选择边线")
+	}
+	if f.Kind == FeatChamfer && f.Distance <= 0 {
+		return nil, fmt.Errorf("倒角距离必须大于 0")
+	}
+	if f.Kind == FeatFillet && f.Radius <= 0 {
+		return nil, fmt.Errorf("圆角半径必须大于 0")
+	}
+	type hit struct {
+		body int
+		edge StructuralEdge
+	}
+	var hits []hit
+	for _, ref := range f.Edges {
+		matched := false
+		for bi, body := range res.Bodies {
+			min, max := body.Bounds()
+			tol := max.Sub(min).Len() * 0.01
+			if tol < 0.2 {
+				tol = 0.2
+			}
+			if se, ok := MatchEdge(body.StructuralEdges(20), ref, tol); ok {
+				hits = append(hits, hit{body: bi, edge: se})
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, fmt.Errorf("找不到所选的边线，模型可能已改变")
+		}
+	}
+	removed := &Mesh{}
+	for _, h := range hits {
+		var cutter *Mesh
+		if f.Kind == FeatChamfer {
+			cutter = ChamferCutter(h.edge, f.Distance)
+		} else {
+			cutter = FilletCutter(h.edge, f.Radius)
+		}
+		if cutter == nil || cutter.Volume() < 1e-9 {
+			continue
+		}
+		res.Bodies[h.body] = Subtract(res.Bodies[h.body], cutter)
+		removed.Append(cutter)
+	}
+	if removed.Volume() < 1e-9 {
+		return nil, fmt.Errorf("所选边线无法生成圆角/倒角（可能不是凸边）")
+	}
+	return removed, nil
 }
 
 // holeMesh builds the cutter for a hole wizard feature: one cutter per point

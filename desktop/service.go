@@ -53,24 +53,27 @@ type DimensionInput struct {
 
 // FeatureInput describes a feature to add or to edit.
 type FeatureInput struct {
-	Kind             string   `json:"kind"`
-	SketchID         string   `json:"sketchId"`
-	Op               string   `json:"op"`
-	Depth            float64  `json:"depth"`
-	Reverse          bool     `json:"reverse"`
-	Midplane         bool     `json:"midplane"`
-	Both             bool     `json:"both"`
-	Through          bool     `json:"through"`
-	Angle            float64  `json:"angle"`
-	Axis             string   `json:"axis"`
-	Diameter         float64  `json:"diameter"`
-	Counterbore      float64  `json:"counterbore"`
-	CounterboreDepth float64  `json:"counterboreDepth"`
-	Countersink      float64  `json:"countersink"`
-	CountersinkAngle float64  `json:"countersinkAngle"`
-	SourceFeature    string   `json:"sourceFeature"`
-	Count            int      `json:"count"`
-	Spacing          cad.Vec3 `json:"spacing"`
+	Kind             string        `json:"kind"`
+	SketchID         string        `json:"sketchId"`
+	Op               string        `json:"op"`
+	Depth            float64       `json:"depth"`
+	Reverse          bool          `json:"reverse"`
+	Midplane         bool          `json:"midplane"`
+	Both             bool          `json:"both"`
+	Through          bool          `json:"through"`
+	Angle            float64       `json:"angle"`
+	Axis             string        `json:"axis"`
+	Diameter         float64       `json:"diameter"`
+	Counterbore      float64       `json:"counterbore"`
+	CounterboreDepth float64       `json:"counterboreDepth"`
+	Countersink      float64       `json:"countersink"`
+	CountersinkAngle float64       `json:"countersinkAngle"`
+	SourceFeature    string        `json:"sourceFeature"`
+	Count            int           `json:"count"`
+	Spacing          cad.Vec3      `json:"spacing"`
+	Distance         float64       `json:"distance"`
+	Radius           float64       `json:"radius"`
+	Edges            []cad.EdgeRef `json:"edges"`
 }
 
 // BodyView is one solid, tessellated for the viewport.
@@ -835,6 +838,7 @@ func (s *Solid) AddFeature(in FeatureInput) (Snapshot, error) {
 		HoleDiameter: in.Diameter, Counterbore: in.Counterbore, CounterboreDepth: in.CounterboreDepth,
 		Countersink: in.Countersink, CountersinkAngle: in.CountersinkAngle,
 		SourceFeature: in.SourceFeature, Count: in.Count, Spacing: in.Spacing,
+		Distance: in.Distance, Radius: in.Radius, Edges: in.Edges,
 	}
 	if f.Op == "" {
 		f.Op = "boss"
@@ -871,6 +875,30 @@ func (s *Solid) AddFeature(in FeatureInput) (Snapshot, error) {
 		if in.Count < 2 {
 			return s.snapshot(), fmt.Errorf("阵列数量至少为 2")
 		}
+	case cad.FeatChamfer:
+		if len(in.Edges) == 0 {
+			return s.snapshot(), fmt.Errorf("请先在视图中选择要倒角的边线")
+		}
+		if in.Distance <= 0 {
+			return s.snapshot(), fmt.Errorf("倒角距离必须大于 0")
+		}
+		f.Op = "cut"
+	case cad.FeatFillet:
+		if len(in.Edges) == 0 {
+			return s.snapshot(), fmt.Errorf("请先在视图中选择要圆角的边线")
+		}
+		if in.Radius <= 0 {
+			return s.snapshot(), fmt.Errorf("圆角半径必须大于 0")
+		}
+		f.Op = "cut"
+	case cad.FeatCircular:
+		if in.SourceFeature == "" {
+			return s.snapshot(), fmt.Errorf("请选择圆周阵列的源特征")
+		}
+		if in.Count < 2 {
+			return s.snapshot(), fmt.Errorf("圆周阵列数量至少为 2")
+		}
+		f.Op = "boss"
 	default:
 		return s.snapshot(), fmt.Errorf("未知特征类型")
 	}
@@ -1045,6 +1073,12 @@ func (s *Solid) featureName(f *cad.Feature) string {
 		base = "异型孔向导"
 	case cad.FeatPattern:
 		base = "线性阵列"
+	case cad.FeatChamfer:
+		base = "倒角"
+	case cad.FeatFillet:
+		base = "圆角"
+	case cad.FeatCircular:
+		base = "圆周阵列"
 	}
 	n := 1
 	for _, other := range s.doc.Features {

@@ -1,4 +1,4 @@
-import { Solid, events, type Snapshot, type SketchView, type FeatureInput, type DimensionInput, type RelationInput, type Vec2 } from "./mygo";
+import { Solid, events, type Snapshot, type SketchView, type FeatureInput, type DimensionInput, type RelationInput, type Vec2, type EdgeRef } from "./mygo";
 import { Viewport, type CanvasEvent, type DisplayStyle, type PickResult } from "./viewport";
 import { SketchController, type SketchHost, type Tool, dimensionAnchor, dimensionText } from "./sketch";
 import { constraintsOf, entitiesOf } from "./doc";
@@ -14,6 +14,7 @@ let selectedNode = "";
 let activeTool: Tool = "select";
 let draft: FeatureDraft | null = null;
 let selectedFace: PickResult | null = null;
+let selectedEdges: EdgeRef[] = [];
 let managerPanel: "tree" | "props" = "tree";
 let hoverTimer: number | null = null;
 
@@ -38,8 +39,27 @@ const vp = new Viewport(canvas, overlay, {
       sketch.onDown(ev, snap.sketch);
       return;
     }
+    const edge = vp.pickEdge(ev.x, ev.y);
+    if (edge) {
+      const same = selectedEdges.some((e) => sameEdge(e, edge));
+      if (ev.shift || ev.ctrl) {
+        selectedEdges = same ? selectedEdges.filter((e) => !sameEdge(e, edge)) : [...selectedEdges, edge];
+      } else {
+        selectedEdges = [edge];
+      }
+      selectedFace = null;
+      vp.highlight.visible = false;
+      vp.setEdgeOverlay(selectedEdges, null);
+      $("#stat-message").textContent = selectedEdges.length ? `已选择 ${selectedEdges.length} 条边线` : "";
+      return;
+    }
     const hit = vp.pick(ev.x, ev.y);
     selectedFace = hit;
+    if (!(ev.shift || ev.ctrl)) {
+      selectedEdges = [];
+      vp.setEdgeOverlay([], null);
+      $("#stat-message").textContent = "";
+    }
     if (hit) {
       vp.highlightFace(ev.x, ev.y);
     } else {
@@ -55,7 +75,13 @@ const vp = new Viewport(canvas, overlay, {
     if (hoverTimer !== null) return;
     hoverTimer = window.setTimeout(() => {
       hoverTimer = null;
-      vp.highlightFace(ev.x, ev.y);
+      const edge = vp.pickEdge(ev.x, ev.y);
+      vp.setEdgeOverlay(selectedEdges, edge);
+      if (edge) {
+        vp.highlight.visible = false;
+      } else {
+        vp.highlightFace(ev.x, ev.y);
+      }
     }, 40);
   },
   onCanvasUp() {
@@ -107,6 +133,12 @@ async function boot() {
   if (snap.sketches.length === 0) {
     toast($("#toast"), "选择基准面并新建草图，然后拉伸生成实体", false);
   }
+}
+
+function sameEdge(a: EdgeRef, b: EdgeRef): boolean {
+  const eq = (p: { x: number; y: number; z: number }, q: { x: number; y: number; z: number }) =>
+    Math.abs(p.x - q.x) < 1e-3 && Math.abs(p.y - q.y) < 1e-3 && Math.abs(p.z - q.z) < 1e-3;
+  return (eq(a.a, b.a) && eq(a.b, b.b)) || (eq(a.a, b.b) && eq(a.b, b.a));
 }
 
 function apply(next: Snapshot) {
@@ -264,6 +296,28 @@ async function runCommand(id: string) {
         render();
         break;
       }
+      case "feature:fillet":
+      case "feature:chamfer":
+      case "feature:circular": {
+        if (!snap.bodies.length) {
+          showToast("还没有实体，无法创建该特征", true);
+          return;
+        }
+        if ((id === "feature:fillet" || id === "feature:chamfer") && selectedEdges.length === 0) {
+          showToast("请先在视图中单击要处理的边线（Shift/Ctrl 可多选）", true);
+          return;
+        }
+        if (id === "feature:circular" && snap.features.length === 0) {
+          showToast("还没有特征，无法圆周阵列", true);
+          return;
+        }
+        const kind = id === "feature:circular" ? "circularPattern" : id.split(":")[1]!;
+        draft = defaultDraft(kind, null, snap);
+        if (kind === "fillet" || kind === "chamfer") draft.edges = [...selectedEdges];
+        managerPanel = "props";
+        render();
+        break;
+      }
       case "evaluate:measure":
       case "evaluate:mass": {
         if (!snap.bodies.length) {
@@ -316,6 +370,21 @@ function onKey(e: KeyboardEvent) {
   if (mod && e.key.toLowerCase() === "z") {
     e.preventDefault();
     void runCommand(e.shiftKey ? "redo" : "undo");
+    return;
+  }
+  if (mod && e.altKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    void runCommand("feature:fillet");
+    return;
+  }
+  if (mod && e.altKey && e.key.toLowerCase() === "c") {
+    e.preventDefault();
+    void runCommand("feature:chamfer");
+    return;
+  }
+  if (mod && e.altKey && e.key.toLowerCase() === "r") {
+    e.preventDefault();
+    void runCommand("feature:circular");
     return;
   }
   if (mod && e.key.toLowerCase() === "s") {
@@ -379,6 +448,7 @@ function render() {
   renderProps();
 
   vp.setSnapshot(snap);
+  vp.setEdgeOverlay(selectedEdges, null);
   vp.setSketchMode(snap.sketch ?? null);
   renderLabels();
   $("#sketch-hud").hidden = !snap.sketch;
@@ -517,10 +587,15 @@ async function createFeature() {
     sourceFeature: draft.sourceFeature,
     count: draft.count,
     spacing: draft.spacing,
+    distance: draft.distance,
+    radius: draft.radius,
+    edges: draft.edges,
   };
   try {
     const next = await Solid.addFeature(input);
     draft = null;
+    selectedEdges = [];
+    vp.setEdgeOverlay([], null);
     managerPanel = "tree";
     selectedNode = "";
     apply(next);

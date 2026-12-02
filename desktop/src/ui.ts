@@ -1,4 +1,4 @@
-import type { Snapshot, SketchView, Constraint, FeatureSummary } from "./mygo";
+import type { Snapshot, SketchView, Constraint, FeatureSummary, EdgeRef } from "./mygo";
 import { entitiesOf, constraintsOf } from "./doc";
 
 export type Tab = "features" | "sketch" | "evaluate" | "view";
@@ -56,8 +56,9 @@ export const COMMANDS: Record<Tab, CommandSpec[]> = {
     { id: "feature:revolve", label: "旋转凸台/基体", icon: "revolve" },
     { id: "feature:hole", label: "异型孔向导", icon: "hole" },
     { id: "feature:pattern", label: "线性阵列", icon: "pattern" },
-    { id: "feature:fillet", label: "圆角", icon: "fillet", disabled: true, reason: "实体圆角尚未实现" },
-    { id: "feature:chamfer", label: "倒角", icon: "chamfer", disabled: true, reason: "实体倒角尚未实现" },
+    { id: "feature:circular", label: "圆周阵列", icon: "revolve" },
+    { id: "feature:fillet", label: "圆角", icon: "fillet" },
+    { id: "feature:chamfer", label: "倒角", icon: "chamfer" },
     { id: "feature:shell", label: "抽壳", icon: "shell", disabled: true, reason: "抽壳尚未实现" },
     { id: "evaluate:mass", label: "质量属性", icon: "mass" },
   ],
@@ -402,7 +403,7 @@ export interface FeatureDraft {
   both: boolean;
   through: boolean;
   angle: number;
-  axis: "x" | "y";
+  axis: "x" | "y" | "z";
   diameter: number;
   counterbore: number;
   counterboreDepth: number;
@@ -411,14 +412,18 @@ export interface FeatureDraft {
   sourceFeature: string;
   count: number;
   spacing: { x: number; y: number; z: number };
+  distance: number;
+  radius: number;
+  edges: EdgeRef[];
 }
 
 export function defaultDraft(kind: string, them: FeatureDraft | null, snap: Snapshot): FeatureDraft {
   const base: FeatureDraft = {
     kind, op: "boss", sketchId: "", depth: 20, reverse: false, midplane: false,
-    both: false, through: false, angle: 360, axis: "y", diameter: 10,
+    both: false, through: false, angle: 360, axis: "z", diameter: 10,
     counterbore: 0, counterboreDepth: 0, countersink: 0, countersinkAngle: 82,
     sourceFeature: "", count: 3, spacing: { x: 30, y: 0, z: 0 },
+    distance: 2, radius: 2, edges: [],
   };
   if (them) return { ...base, ...them };
   const unused = snap.sketches.find((s) => !snap.features.some((f) => f.sketchId === s.id));
@@ -429,6 +434,11 @@ export function defaultDraft(kind: string, them: FeatureDraft | null, snap: Snap
     base.through = true;
   }
   if (kind === "extrude") base.depth = 20;
+  if (kind === "circularPattern") {
+    base.count = 4;
+    base.angle = 360;
+    base.axis = "z";
+  }
   return base;
 }
 
@@ -443,7 +453,8 @@ export function renderFeaturePanel(host: HTMLElement, snap: Snapshot, draft: Fea
   host.replaceChildren();
   const wrap = document.createElement("div");
   wrap.className = "property";
-  const kindLabel = { extrude: "拉伸", revolve: "旋转", hole: "异型孔向导", pattern: "线性阵列" }[draft.kind] ?? draft.kind;
+  const kindLabel = ({ extrude: "拉伸", revolve: "旋转", hole: "异型孔向导", pattern: "线性阵列",
+    circularPattern: "圆周阵列", chamfer: "倒角", fillet: "圆角" } as Record<string, string>)[draft.kind] ?? draft.kind;
   const sketchOptions = snap.sketches.map((s) => `<option value="${s.id}" ${s.id === draft.sketchId ? "selected" : ""}>${escapeHTML(s.name)}（${escapeHTML(s.support)}）</option>`).join("");
   const featureOptions = snap.features.map((f) => `<option value="${f.id}" ${f.id === draft.sourceFeature ? "selected" : ""}>${escapeHTML(f.name)}</option>`).join("");
 
@@ -484,6 +495,27 @@ export function renderFeaturePanel(host: HTMLElement, snap: Snapshot, draft: Fea
       <div class="pm-row"><label>锥形沉头</label><input type="number" id="f-cs" value="${draft.countersink}" step="0.5" min="0" /><span class="unit">⌀</span></div>
       <div class="pm-row"><label>沉头角度</label><input type="number" id="f-csa" value="${draft.countersinkAngle}" step="1" min="1" max="179" /><span class="unit">°</span></div>
       <div class="pm-note">孔位取草图里的点或圆的圆心；每个点生成一个孔。</div>`;
+  } else if (draft.kind === "chamfer") {
+    body = `
+      <div class="pm-row"><label>距离</label><input type="number" id="f-dist" value="${draft.distance}" step="0.5" min="0.01" /><span class="unit">mm</span></div>
+      <div class="pm-note">已选择 <b>${draft.edges.length}</b> 条边线。在视图中单击边线可选中，Shift/Ctrl 可多选；只对凸边生效。</div>`;
+  } else if (draft.kind === "fillet") {
+    body = `
+      <div class="pm-row"><label>半径</label><input type="number" id="f-rad" value="${draft.radius}" step="0.5" min="0.01" /><span class="unit">mm</span></div>
+      <div class="pm-note">已选择 <b>${draft.edges.length}</b> 条边线。圆角按滚动圆柱切除，只对凸边生效；半径大于相邻面尺寸时会失败。</div>`;
+  } else if (draft.kind === "circularPattern") {
+    body = `
+      <div class="pm-row"><label>源特征</label><select id="f-src">${featureOptions || `<option value="">（无）</option>`}</select></div>
+      <div class="pm-row"><label>数量</label><input type="number" id="f-count" value="${draft.count}" step="1" min="2" /></div>
+      <div class="pm-row"><label>总角度</label><input type="number" id="f-angle" value="${draft.angle}" step="15" min="1" max="360" /><span class="unit">°</span></div>
+      <div class="pm-row"><label>旋转轴</label>
+        <div class="pm-seg">
+          <button data-axis="x" class="${draft.axis === "x" ? "on" : ""}">X</button>
+          <button data-axis="y" class="${draft.axis === "y" ? "on" : ""}">Y</button>
+          <button data-axis="z" class="${draft.axis === "z" ? "on" : ""}">Z</button>
+        </div>
+      </div>
+      <div class="pm-note">绕原点坐标轴等间距复制源特征；数量包含源特征本身。</div>`;
   } else {
     body = `
       <div class="pm-row"><label>源特征</label><select id="f-src">${featureOptions || `<option value="">（无）</option>`}</select></div>
@@ -494,7 +526,7 @@ export function renderFeaturePanel(host: HTMLElement, snap: Snapshot, draft: Fea
       <div class="pm-note">数量包含源特征本身，沿间距方向按序复制。</div>`;
   }
 
-  const sketchRow = draft.kind === "pattern" ? "" : `
+  const sketchRow = draft.kind === "pattern" || draft.kind === "circularPattern" ? "" : `
       <div class="pm-row"><label>草图</label><select id="f-sketch">${sketchOptions || `<option value="">（无草图）</option>`}</select></div>`;
 
   wrap.innerHTML = `
@@ -516,6 +548,8 @@ export function renderFeaturePanel(host: HTMLElement, snap: Snapshot, draft: Fea
   };
   bindNumber("f-depth", "depth");
   bindNumber("f-angle", "angle");
+  bindNumber("f-dist", "distance");
+  bindNumber("f-rad", "radius");
   bindNumber("f-dia", "diameter");
   bindNumber("f-cb", "counterbore");
   bindNumber("f-cbd", "counterboreDepth");

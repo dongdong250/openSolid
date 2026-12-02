@@ -174,6 +174,6 @@ DEVELOPER_DIR=/Volumes/Software2/Xcode.app/Contents/Developer ./build-dmg.sh --c
   （`.github/workflows/desktop.yml`）。Windows 上默认以 ANGLE/SwiftShader 软件渲染，
   保证无 GPU 的虚拟机也能显示视口；`OPEN_SOLID_GPU=1` 走硬件路径。
 - **能力口径**：只把已实现并验证的能力写入文档（见 README 的能力矩阵与已知限制）。
-  网格内核、布尔 T 形接点、无稳定面引用、未实现实体圆角/倒角/抽壳/放样与装配，
+  网格内核、布尔 T 形接点、无稳定面引用、圆角/倒角仅限凸的直边、未实现抽壳/放样与装配，
   都必须如实标注；未实现命令在界面上保持禁用并给出原因。
 

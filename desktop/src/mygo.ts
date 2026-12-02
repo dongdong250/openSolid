@@ -46,6 +46,18 @@ export interface DimensionInput {
 }
 
 /**
+ * EdgeRef names a straight model edge by its endpoints. The kernel has no
+ * persistent topology ids yet, so a feature stores the edge's endpoints at
+ * creation time and a rebuild matches them by proximity and direction; an
+ * edge that no longer exists fails the feature instead of rounding the wrong
+ * one.
+ */
+export interface EdgeRef {
+  a: Vec3;
+  b: Vec3;
+}
+
+/**
  * Entity is one sketch entity. Every entity is defined by its points so that
  * the constraint solver only ever moves point coordinates; a circle's radius
  * is its only extra variable.
@@ -97,6 +109,9 @@ export interface FeatureInput {
   sourceFeature: string;
   count: number;
   spacing: Vec3;
+  distance: number;
+  radius: number;
+  edges: EdgeRef[];
 }
 
 /** FeatureSummary is what the feature manager shows for one entry. */

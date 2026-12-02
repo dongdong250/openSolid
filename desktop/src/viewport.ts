@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { Snapshot, SketchView, Entity, Vec2, Vec3 } from "./mygo";
+import type { Snapshot, SketchView, Entity, Vec2, Vec3, EdgeRef } from "./mygo";
 import { entitiesOf } from "./doc";
 
 export type DisplayStyle = "shadedEdges" | "shaded" | "hlv" | "hidden" | "wire";
@@ -61,6 +61,8 @@ export class Viewport {
 
   planes: THREE.Mesh[] = [];
   planeLabels: { key: string; name: string; mesh: THREE.Mesh }[] = [];
+  selectedEdges: THREE.LineSegments;
+  hoverEdge: THREE.LineSegments;
 
   style: DisplayStyle = "shadedEdges";
   snap: Snapshot | null = null;
@@ -118,6 +120,25 @@ export class Viewport {
     this.highlight.renderOrder = 5;
     this.highlight.visible = false;
     this.scene.add(this.highlight);
+
+    // Edge selection and hover, drawn over the shaded body as SolidWorks
+    // shows picked edges.
+    const edgeGeo = new THREE.BufferGeometry();
+    this.selectedEdges = new THREE.LineSegments(
+      edgeGeo,
+      new THREE.LineBasicMaterial({ color: "#2b7cff", depthTest: false, transparent: true, opacity: 0.95 }),
+    );
+    this.selectedEdges.renderOrder = 8;
+    this.selectedEdges.frustumCulled = false;
+    this.scene.add(this.selectedEdges);
+    const hoverGeo = new THREE.BufferGeometry();
+    this.hoverEdge = new THREE.LineSegments(
+      hoverGeo,
+      new THREE.LineBasicMaterial({ color: "#ff8b1a", depthTest: false }),
+    );
+    this.hoverEdge.renderOrder = 9;
+    this.hoverEdge.frustumCulled = false;
+    this.scene.add(this.hoverEdge);
 
     this.buildPlanes();
     this.buildOrigin();
@@ -303,6 +324,46 @@ export class Viewport {
     if (!this.raycaster.ray.intersectPlane(this.sketchPlane, hit)) return null;
     const d = hit.clone().sub(this.sketchBasis.origin);
     return { x: d.dot(this.sketchBasis.x), y: d.dot(this.sketchBasis.y) };
+  }
+
+  /** Picks a model edge in screen space: every rendered edge segment is
+   *  projected and the nearest one within tol pixels wins. Screen-space
+   *  picking keeps the hit area constant at any zoom. */
+  pickEdge(x: number, y: number, tol = 10): EdgeRef | null {
+    if (!this.snap) return null;
+    let best: { a: Vec3; b: Vec3; d: number } | null = null;
+    for (const body of this.snap.bodies) {
+      for (let i = 0; i + 5 < body.edges.length; i += 6) {
+        const a = { x: body.edges[i]!, y: body.edges[i + 1]!, z: body.edges[i + 2]! };
+        const b = { x: body.edges[i + 3]!, y: body.edges[i + 4]!, z: body.edges[i + 5]! };
+        const pa = this.project(new THREE.Vector3(a.x, a.y, a.z));
+        const pb = this.project(new THREE.Vector3(b.x, b.y, b.z));
+        if (pa.behind && pb.behind) continue;
+        const d = segDist2D({ x, y }, pa, pb);
+        if (d < tol && (!best || d < best.d)) best = { a, b, d };
+      }
+    }
+    return best ? { a: best.a, b: best.b } : null;
+  }
+
+  /** Draws the picked edges blue and the hovered one orange, over the body. */
+  setEdgeOverlay(selected: EdgeRef[], hover: EdgeRef | null) {
+    const build = (list: EdgeRef[]) => {
+      const arr: number[] = [];
+      for (const e of list) {
+        arr.push(e.a.x, e.a.y, e.a.z, e.b.x, e.b.y, e.b.z);
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(arr, 3));
+      return g;
+    };
+    this.selectedEdges.geometry.dispose();
+    this.selectedEdges.geometry = build(selected);
+    this.selectedEdges.visible = selected.length > 0;
+    this.hoverEdge.geometry.dispose();
+    this.hoverEdge.geometry = build(hover ? [hover] : []);
+    this.hoverEdge.visible = !!hover;
+    this.invalidate();
   }
 
   /** Ray-casts the current pointer against the bodies. */
@@ -764,6 +825,15 @@ export class Viewport {
       ctx.fillText(name, cx + v.x * (len + 4) - 3, cy - v.y * (len + 4) + 3);
     }
   }
+}
+
+function segDist2D(p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len = dx * dx + dy * dy;
+  if (len < 1e-9) return Math.hypot(p.x - a.x, p.y - a.y);
+  let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
 export function clamp(v: number, lo: number, hi: number) {

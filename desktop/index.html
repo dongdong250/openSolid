@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>openSolid</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="titlebar" id="titlebar">
+        <div class="brand">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2 21 7v10L12 22 3 17V7Z" fill="none" stroke="currentColor" stroke-width="1.6" />
+            <path d="M12 7v8M3 7l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".7" />
+          </svg>
+          <span>openSolid</span>
+        </div>
+        <div class="doc-title"><span id="doc-name">零件1</span><span id="doc-dirty" class="dirty" hidden>*</span></div>
+        <div class="titlebar-tools">
+          <button id="tb-undo" class="tb" title="撤销 (Ctrl+Z)">↶</button>
+          <button id="tb-redo" class="tb" title="重做 (Ctrl+Shift+Z)">↷</button>
+          <button id="tb-save" class="tb" title="保存 (Ctrl+S)">💾</button>
+        </div>
+      </header>
+
+      <nav class="commandbar">
+        <div class="tabs" id="tabs"></div>
+        <div class="commands" id="commands"></div>
+      </nav>
+
+      <main class="workspace" id="workspace">
+        <aside class="manager" id="manager">
+          <div class="manager-tabs">
+            <button class="mtab active" data-panel="tree">特征管理器</button>
+            <button class="mtab" data-panel="props">属性管理器</button>
+          </div>
+          <div class="manager-body">
+            <div class="panel" id="panel-tree">
+              <div class="filterbar">
+                <input id="tree-filter" placeholder="过滤特征树…" autocomplete="off" />
+              </div>
+              <div class="tree" id="tree"></div>
+            </div>
+            <div class="panel" id="panel-props" hidden></div>
+          </div>
+        </aside>
+
+        <section class="viewport" id="viewport">
+          <canvas id="canvas"></canvas>
+          <div class="overlay" id="overlay"></div>
+          <div class="view-hud">
+            <div class="triad" id="triad"><canvas id="triad-canvas" width="64" height="64" style="width:64px;height:64px"></canvas></div>
+            <div class="view-name" id="view-name">等轴测</div>
+          </div>
+          <div class="sketch-hud" id="sketch-hud" hidden>
+            <div class="sketch-tools" id="sketch-tools"></div>
+            <div class="cursor-readout" id="cursor-readout"></div>
+          </div>
+          <div class="view-tools">
+            <button class="vtool" data-command="view:fit" title="适合窗口 (F)">⤢</button>
+            <button class="vtool" data-command="view:iso" title="等轴测 (Ctrl+7)">◈</button>
+            <button class="vtool" data-command="view:front" title="前视 (Ctrl+1)">▣</button>
+            <button class="vtool" data-command="view:top" title="上视 (Ctrl+5)">▤</button>
+            <button class="vtool" data-command="view:right" title="右视 (Ctrl+3)">▥</button>
+            <button class="vtool" data-command="style:shadedEdges" title="带边线上色">▧</button>
+          </div>
+          <div class="toast" id="toast" hidden></div>
+        </section>
+
+        <aside class="taskpane" id="taskpane">
+          <button class="tp" title="设计库">▤</button>
+          <button class="tp" title="外观">◐</button>
+          <button class="tp" title="工具箱">✦</button>
+          <button class="tp" title="帮助">?</button>
+        </aside>
+      </main>
+
+      <footer class="statusbar">
+        <span class="stat" id="stat-mode">零件</span>
+        <span class="stat" id="stat-sketch">未编辑草图</span>
+        <span class="stat" id="stat-unit">单位：mm</span>
+        <span class="stat grow" id="stat-message"></span>
+        <span class="stat" id="stat-volume"></span>
+        <span class="stat" id="stat-platform"></span>
+      </footer>
+    </div>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

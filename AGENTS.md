@@ -157,3 +157,23 @@ DEVELOPER_DIR=/Volumes/Software2/Xcode.app/Contents/Developer ./build-dmg.sh --c
 - 工程 target 只支持 macOS。
 - 当前机器的完整 Xcode 安装在 `/Volumes/Software2/Xcode.app`（Xcode 27.0）。命令行可能仍指向 Command Line Tools；编译打包使用上文的 `build-dmg.sh`，脚本会选择完整 Xcode，必要时显式设置 `DEVELOPER_DIR=/Volumes/Software2/Xcode.app/Contents/Developer`。
 - 验证结果必须基于实际运行，明确区分已实现功能、目标架构和未验证事项。
+
+## 跨平台桌面版（`desktop/`，2026-12-02）
+
+仓库新增 `desktop/`：openSolid 的 Go + mygo 跨平台实现，供 Windows、macOS、Linux 使用同一份代码。
+原 SwiftUI/Metal 应用保留为 macOS 原生实现与交互基准，两者共享同一套 SolidWorks 式操作约定。
+详见 [desktop/README.md](desktop/README.md)。
+
+- **边界**：建模内核在 `desktop/internal/cad/`（纯 Go、无 cgo、可交叉编译）；`desktop/service.go`
+  是唯一绑定到前端的服务，持有文档、撤销栈与快照；`desktop/src/` 只负责界面与视口，
+  不持有内核状态。数据流固定为「输入 → 命令 → 内核变更 → 快照 → 渲染」。
+- **构建入口**：`cd desktop && bun install && bun run build`；内核测试 `go test ./...`；
+  修改 Go 服务端结构或方法后必须运行 `bun run generate` 重新生成 `src/mygo.ts`。
+  不把前端直接改文档数据当作功能实现。
+- **平台**：CI 在 Windows、macOS、Linux 上分别构建并交叉编译三个目标
+  （`.github/workflows/desktop.yml`）。Windows 上默认以 ANGLE/SwiftShader 软件渲染，
+  保证无 GPU 的虚拟机也能显示视口；`OPEN_SOLID_GPU=1` 走硬件路径。
+- **能力口径**：只把已实现并验证的能力写入文档（见 README 的能力矩阵与已知限制）。
+  网格内核、布尔 T 形接点、无稳定面引用、未实现实体圆角/倒角/抽壳/放样与装配，
+  都必须如实标注；未实现命令在界面上保持禁用并给出原因。
+

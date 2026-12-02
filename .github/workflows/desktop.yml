@@ -1,0 +1,74 @@
+name: desktop
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: Windows x64（exe + 安装包）
+          - os: macos-latest
+            package: macOS arm64（.app + .dmg）
+          - os: ubuntu-latest
+            package: Linux x64（二进制 + 包）
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+          cache-dependency-path: desktop/go.sum
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.x"
+
+      - name: 安装前端依赖
+        run: bun install --frozen-lockfile
+
+      - name: 前端类型检查与构建
+        run: bun run build:web
+
+      - name: 内核与求解器测试
+        run: go test ./...
+
+      - name: 三个桌面平台交叉编译检查
+        shell: bash
+        run: |
+          GOOS=windows GOARCH=amd64 go build ./internal/... ./...
+          GOOS=darwin  GOARCH=arm64 go build ./internal/... ./...
+          GOOS=linux   GOARCH=amd64 go build ./internal/... ./...
+
+      - name: 打包本机应用
+        run: bun run build
+
+      - name: 收集产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: openSolid-${{ matrix.os }}
+          path: |
+            desktop/build/**
+          if-no-files-found: error
+          retention-days: 14
